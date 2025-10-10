@@ -98,10 +98,11 @@ class RayPPOTrainer(RayBaseTrainer):
         self.metrics = Metric()
         self.kwargs = kwargs
         self.set_actor_log_prob_skip_flag()
-        self.addition_columns = ['values']
-        self.addition_consumers = ["compute_kl", "critic_train", "critic_compute_values", "ppo_metrics"]
+        # self.addition_columns = ['values']
+        # self.addition_consumers = ["compute_kl", "critic_train", "critic_compute_values", "ppo_metrics"]
         if self.dataset_additional_keys:
             self.addition_columns.extend(self.dataset_additional_keys)
+        self.td_max_len = self.global_batch_size
         self.transfer_dock_init()
 
     def transfer_dock_init(self):
@@ -114,7 +115,43 @@ class RayPPOTrainer(RayBaseTrainer):
         ray.get(self.td_mgr.init_ready.remote())
         self.td = get_tensordock_client()
 
-        self.td.topic_add_cols_and_consumers(self.consumer_columns,self.addition_consumers)
+        experience_columns = ["prompts", "prompt_length", "responses", "response_length", "attention_mask", "labels",
+            "input_ids", "input_ids_length", "actor_rollout", "rm_scores", "token_level_rewards", "old_log_prob",
+            "ref_log_prob", "advantages", "returns"]
+        experience_consumers = ["trainer", "actor_rollout", "actor_log_prob", "ref_log_prob",
+            "actor_train", "compute_advantage", "rule_reward", "reward_scores", "ppo_metrics"]
+
+        if self.dataset_additional_keys :
+            for column in self.dataset_additional_keys :
+                if column not in experience_columns :
+                    experience_columns.append(column)
+
+        self.td.add_topic(
+                prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=experience_columns, experience_consumers=experience_consumers, metrics=self.metrics, # topic = DEFAULT_TOPIC
+        )
+        consumer_columns = {
+            "actor_rollout" : ['prompts', 'prompt_length'],
+            "actor_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
+            "compute_kl": ["old_log_prob", "ref_log_prob", "responses", "rm_scores", "response_length"],
+            "critic_train":  ["responses", "advantages", "returns",
+                             "input_ids", "response_length", "prompt_length", "values"],
+            "critic_compute_values":  ['input_ids', 'prompt_length', "responses", "response_length"],
+            "ref_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
+            "actor_train" : ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length",
+                "prompt_length"],
+            "rule_reward" : ["prompts", "responses", "response_length",
+                *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "reward_scores" : ["input_ids", "prompt_length", "responses", "response_length",
+                *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "ppo_metrics" : ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length","values"],
+        }
+
+        if self.adv_estimator == "gae" :
+            consumer_columns["compute_advantage"] = ["values", "responses", "token_level_rewards", "response_length"]
+            if not self.use_kl_in_reward :
+                consumer_columns["compute_advantage"] = ["values", "responses", "rm_scores", "response_length"]
+        else :
+            consumer_columns["compute_advantage"] = ["responses", "rm_scores", "response_length"]
 
         self.actor_worker.sync_init_transfer_dock()
         self.ref_worker.sync_init_transfer_dock()

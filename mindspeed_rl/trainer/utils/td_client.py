@@ -83,10 +83,6 @@ class TensorDockClient:
             f"experience_consumers={experience_consumers}"
         )
 
-    def topic_add_cols_and_consumers(self, columns:List[str], consumers: List[str], topic: str = DEFAULT_TOPIC) -> None:
-        if columns and consumers:
-            ray.get(self.manager.topic_add_cols_and_consumers.remote(columns, consumers, topic))
-
     def delete_topic(self, topic: str = DEFAULT_TOPIC) -> None:
         """
         Delete the specified topic, including tables on the manager and all shards.

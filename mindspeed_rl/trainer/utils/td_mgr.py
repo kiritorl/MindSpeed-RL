@@ -199,12 +199,6 @@ class TensorDockManager:
                 experience_columns=meta.experience_columns,
             ))
 
-    def topic_add_cols_and_consumers(self, columns:List[str], consumers: List[str], topic: str) -> None:
-        meta_data = self.topics[topic]
-        for consumer in consumers:
-            meta_data.consumer_columns[consumer] = columns
-
-
     def delete_topic(self, topic: str) -> None:
         """
         Delete the specified topic by removing its tables from all shards and clearing metadata.
