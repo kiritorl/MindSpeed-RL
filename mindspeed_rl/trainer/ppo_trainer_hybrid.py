@@ -9,6 +9,8 @@ import torch
 from codetiming import Timer
 from torch.utils.data import DataLoader
 
+from mindspeed_rl.trainer.utils.td_mgr import TensorDockManager
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.utils.tokenizer import BaseTokenizer
 from mindspeed_rl.workers.rule_reward import RuleReward
 from mindspeed_rl.trainer.base import RayBaseTrainer
@@ -112,7 +114,7 @@ class RayPPOTrainer(RayBaseTrainer):
         ray.get(self.td_mgr.init_ready.remote())
         self.td = get_tensordock_client()
 
-        self.td.add_topic(prompts_num=self.global_batch_size, n_samples_per_prompt=self.n_samples_per_prompt, metrics=self.metrics, addition_columns=self.addition_columns, addition_consumers=self.addition_consumers)
+        self.td.topic_add_cols_and_consumers(self.consumer_columns,self.addition_consumers)
 
         self.actor_worker.sync_init_transfer_dock()
         self.ref_worker.sync_init_transfer_dock()
@@ -149,7 +151,7 @@ class RayPPOTrainer(RayBaseTrainer):
         while iteration < self.train_iters:
             self.td.clear_topic()
             batch = next(data_iters)
-            batch, indexes = put_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys)
+            batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys)
             self.td.put_experience(data_dict=batch, indexes=indexes)
 
             with Timer(name='iteration', logger=None) as all_timer:
@@ -275,13 +277,13 @@ class RayPPOTrainer(RayBaseTrainer):
             ray.get(apply_kl_penalty_ref)
         end_kl_time = time.time()
         self.td.update_metrics(
-            "timing/adv",
-            value=[round(end_adv_time, 4), round(start_adv_time, 4)],
+            "timing/kl",
+            value=[round(end_kl_time, 4), round(start_kl_time, 4)],
             cumulate=True
         )
         self.td.update_metrics(
-            "end_time/end_adv_time",
-            value=[round(end_adv_time, 4)],
+            "end_time/end_kl_time",
+            value=[round(end_kl_time, 4)],
             cumulate=True
         )
 
