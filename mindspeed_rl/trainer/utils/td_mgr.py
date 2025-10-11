@@ -7,8 +7,6 @@ from torch import Tensor
 from typing import List, Dict, Optional
 from dataclasses import dataclass, field
 
-from torch.utils.hipify.hipify_python import meta_data
-
 from mindspeed_rl.utils.loggers import Loggers
 from mindspeed_rl.utils.metrics import Metric
 from mindspeed_rl.trainer.utils.td_data import TensorDockShard
