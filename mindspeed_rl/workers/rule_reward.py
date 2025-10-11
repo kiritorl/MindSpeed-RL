@@ -78,7 +78,7 @@ class RuleReward(object):
                         output["metric_for_dapo"] = metric
                     logger.info("finish compute scores")
                     output = padding_dict_to_tensor_dict(output)
-                    cur_td.put_experience(data_dict=output, indexes=index)
+                    self.td.put_experience(data_dict=output, indexes=index)
                 else:
                     batch_mm_data = self.td.get_experience(experience_consumer_stage, index, "multimodal")
                     batch_data.update(batch_mm_data)
