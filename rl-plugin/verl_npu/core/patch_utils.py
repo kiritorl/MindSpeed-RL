@@ -12,6 +12,7 @@ import importlib
 from importlib import metadata
 import logging
 from typing import List, Dict, Any
+from contextlib import contextmanager
 from functools import lru_cache
 
 logger = logging.getLogger(__name__)
@@ -150,3 +151,20 @@ def is_torch_npu_available() -> bool:
     import torch_npu  # noqa: F401
 
     return hasattr(torch, "npu") and torch.npu.is_available()
+
+_COMPILE = None
+
+def init_torch_compile(compile):
+    global _COMPILE
+    _COMPILE = compile
+
+@contextmanager
+def replace_torch_compile():
+    """Context manager to temporarily replace torch.compile with a dummy function"""
+    original_compile = torch.compile  # Save the original function
+    torch.compile = _COMPILE  # Replace with our dummy
+
+    try:
+        yield  # Execute the code inside the 'with' block
+    finally:
+        torch.compile = original_compile  # Restore the original function

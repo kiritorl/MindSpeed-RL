@@ -17,6 +17,9 @@ import psutil
 from codetiming import Timer
 
 try:
+    import torch
+    from verl_npu.core import init_torch_compile, replace_torch_compile
+    init_torch_compile(torch.compile)
     from mindspeed.megatron_adaptor import repatch
 except ImportError:
     repatch = None
@@ -37,6 +40,121 @@ from verl.utils.profiler import (
 from verl_npu.core import NPUPatchHelper
 
 class ActorRolloutRefWorkerPatch(NPUPatchHelper[ActorRolloutRefWorker]):
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def init_model(self):
+        if self.config.model.get("external_lib", None) is not None:
+            # This is used to import external_lib into the huggingface systems
+            import importlib
+
+            importlib.import_module(self.config.model.external_lib)
+
+        from verl.utils.torch_dtypes import PrecisionType
+
+        override_model_config = OmegaConf.to_container(OmegaConf.create(self.config.model.get("override_config", {})))
+        if self._is_actor:
+            override_transformer_config = OmegaConf.to_container(
+                OmegaConf.create(self.config.actor.megatron.get("override_transformer_config", {}))
+            )
+            override_ddp_config = OmegaConf.to_container(
+                OmegaConf.create(self.config.actor.megatron.get("override_ddp_config", {}))
+            )
+        elif self._is_ref:
+            override_transformer_config = OmegaConf.to_container(
+                OmegaConf.create(self.config.ref.megatron.get("override_transformer_config", {}))
+            )
+        else:
+            override_transformer_config = {}
+        self.param_dtype = torch.bfloat16
+        log_gpu_memory_usage("Before init actor model and optimizer", logger=logger)
+        self.dtype = PrecisionType.to_dtype(self.param_dtype)
+        if self._is_actor or self._is_rollout:
+            # we need the model for actor and rollout
+            optim_config = self.config.actor.optim if self._is_actor else None
+            (
+                self.actor_module,
+                self.actor_optimizer,
+                self.actor_optimizer_scheduler,
+                self.actor_model_config,
+                self.actor_optim_config,
+            ) = self._build_model_optimizer(
+                model_path=self.config.model.path,
+                optim_config=optim_config,
+                override_model_config=override_model_config,
+                override_transformer_config=override_transformer_config,
+                override_ddp_config=override_ddp_config,
+            )
+            if self._is_offload_param:
+                offload_megatron_model_to_cpu(self.actor_module)
+                log_gpu_memory_usage("After offload actor params and grad during init", logger=logger)
+            if self._is_offload_optimizer:
+                offload_megatron_optimizer(self.actor_optimizer)
+                log_gpu_memory_usage("After offload actor optimizer during init", logger=logger)
+
+        if self._is_actor:
+            actor_cfg = omega_conf_to_dataclass(self.config.actor)
+            self.actor = MegatronPPOActor(
+                config=actor_cfg,
+                model_config=self.actor_model_config,
+                hf_config=self.hf_config,
+                tf_config=self.tf_config,
+                actor_module=self.actor_module,
+                actor_optimizer=self.actor_optimizer,
+            )
+            log_gpu_memory_usage("After MegatronPPOActor init", logger=logger)
+
+        if self._is_rollout:
+            with replace_torch_compile():
+                self.rollout, self.sharding_manager = self._build_rollout(
+                    trust_remote_code=self.config.model.get("trust_remote_code", False)
+                )
+            # used for sleep/wake_up
+            self.rollout.sharding_manager = self.sharding_manager
+            log_gpu_memory_usage("After rollout init", logger=logger)
+
+        if self._is_ref:
+            self.ref_module, self.ref_model_config = self._build_model_optimizer(
+                model_path=self.config.model.path,
+                optim_config=None,
+                override_model_config=override_model_config,
+                override_transformer_config=override_transformer_config,
+            )
+            log_gpu_memory_usage("After ref model init", logger=logger)
+            self.ref_policy = MegatronPPOActor(
+                config=self.config.ref,
+                model_config=self.ref_model_config,
+                hf_config=self.hf_config,
+                tf_config=self.tf_config,
+                actor_module=self.ref_module,
+                actor_optimizer=None,
+            )
+            if self._ref_is_offload_param:
+                offload_megatron_model_to_cpu(self.ref_module)
+                log_gpu_memory_usage("After offload ref params during init", logger=logger)
+
+        if self._is_actor:
+            self.flops_counter = FlopsCounter(self.actor_model_config)
+            self.checkpoint_mananager = MegatronCheckpointManager(
+                config=self.config,
+                checkpoint_config=self.config.actor.checkpoint,
+                model_config=self.actor_model_config,
+                transformer_config=self.tf_config,
+                role="actor",
+                model=self.actor_module,
+                arch=self.architectures[0],
+                hf_config=self.hf_config,
+                param_dtype=self.param_dtype,
+                share_embeddings_and_output_weights=self.share_embeddings_and_output_weights,
+                processing_class=self.processor if self.processor is not None else self.tokenizer,
+                optimizer=self.actor_optimizer,
+                optimizer_scheduler=self.actor_optimizer_scheduler,
+                use_distributed_optimizer=self.config.actor.megatron.use_distributed_optimizer,
+                use_checkpoint_opt_param_scheduler=self.config.actor.optim.use_checkpoint_opt_param_scheduler,
+                bridge=self.bridge,
+                use_dist_checkpointing=self.config.actor.megatron.use_dist_checkpointing,
+            )
+        get_torch_device().empty_cache()
+        log_gpu_memory_usage("After init_model finish", logger=logger)
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"))
     @GPUMemoryLogger(role="compute_log_prob", logger=logger)

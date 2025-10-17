@@ -51,4 +51,6 @@ from .patch_utils import (
     record_patch_entry,
     # NPU condition functions
     is_torch_npu_available,
+    init_torch_compile,
+    replace_torch_compile,
 )
