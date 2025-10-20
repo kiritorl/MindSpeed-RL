@@ -6,7 +6,7 @@ import ray
 
 from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.trainer.utils.td_mgr import TensorDockManager
-from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience
+from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience, prepare_dummy_response
 from mindspeed_rl.utils.tokenizer import BaseTokenizer
 from mindspeed_rl.workers.dynamic_sampling import DynamicSampling
 from mindspeed_rl.workers.rule_reward import RuleReward
@@ -230,6 +230,9 @@ class RayDAPOTrainer(RayBaseTrainer):
                 batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys,
                                                         indexes=index_list, add_another_batch=add_another_batch)
                 self.td.put_experience(data_dict=batch, indexes=indexes, topic="sampling")
+                if self.enable_partial_rollout:
+                    dummy_response = prepare_dummy_response(indexes=indexes)
+                    self.td.put_experience(data_dict=dummy_response, indexes=indexes, topic="sampling", data_status="partial_ready") 
         else:
             if is_multimodal():
                 self.td.clear_topic(topic="multimodal")
@@ -237,6 +240,9 @@ class RayDAPOTrainer(RayBaseTrainer):
             batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys,
                                                     add_another_batch=add_another_batch)
             self.td.put_experience(data_dict=batch, indexes=indexes)
+            if self.enable_partial_rollout:
+                dummy_response = prepare_dummy_response(indexes=indexes)
+                self.td.put_experience(data_dict=dummy_response, indexes=indexes, data_status="partial_ready") 
 
     def fit(self, data_loader):
         """
@@ -353,7 +359,12 @@ class RayDAPOTrainer(RayBaseTrainer):
             if iteration % self.save_interval == 0 or iteration == self.train_iters:
                 self.save_checkpoint(iteration)
 
-            self.td.clear_topic()
+            if self.enable_partial_rollout:
+                self.td.refine_topic_for_partial_rollout(topic="sampling") if self.should_filter else self.td.refine_topic_for_partial_rollout()
+            else:
+                self.td.clear_topic(topic="sampling") if self.should_filter else self.td.clear_topic()
+            if self.enable_partial_rollout:
+                self.td.increment_ages(topic="sampling") if self.should_filter else self.td.increment_ages()
             if self.should_filter:
                 logger.info(f"dapo fit clear")
                 # 刷新current train prompt num, 和filter_groups_train_batch_size比较

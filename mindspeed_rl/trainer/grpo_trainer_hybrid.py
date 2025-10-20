@@ -4,7 +4,7 @@ import time
 from typing import List, Union, Dict
 import time
 import ray
-from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience
+from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience, prepare_dummy_response
 import torch
 from codetiming import Timer
 from torch.utils.data import DataLoader
@@ -155,6 +155,8 @@ class RayGRPOTrainer(RayBaseTrainer):
                           experience_columns = experience_columns,
                           experience_consumers = experience_consumers,
                           metrics = self.metrics,
+                          max_age=self.partial_rollout_max_split,
+                          GBS_train=self.global_batch_size,
                           # topic = DEFAULT_TOPIC
                           )
         consumer_columns = {
@@ -176,6 +178,7 @@ class RayGRPOTrainer(RayBaseTrainer):
             consumer_columns["compute_advantage"] = ["responses", "rm_scores", "response_length"]
 
         if is_multimodal():
+            consumer_columns["actor_rollout"].extend(["input_ids", "input_ids_length"])
             consumer_columns["actor_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
             consumer_columns["ref_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
             consumer_columns["actor_train"].extend(["attention_mask", "position_ids"])
@@ -220,7 +223,7 @@ class RayGRPOTrainer(RayBaseTrainer):
             self.td.register_consumer_columns_mapping(mm_consumer_columns, "multimodal")
 
         if self.enable_partial_rollout :
-            consumer_columns["actor_rollout"].extend(["responses", "response_length", "age"])
+            consumer_columns["actor_rollout"].extend(["responses", "response_length"])
         self.td.register_consumer_columns_mapping(consumer_columns)
 
         '''
@@ -279,8 +282,10 @@ class RayGRPOTrainer(RayBaseTrainer):
             first_batch = next(data_iters)
             batch, indexes = prepare_prompts_experience(first_batch, self.n_samples_per_prompt,
                                                             self.dataset_additional_keys,
-                                                            add_another_batch=True)
-            self.td.put_experience(data_dict=batch, indexes=indexes, is_prompt=True)
+                                                            add_another_batch=False)
+            self.td.put_experience(data_dict=batch, indexes=indexes)
+            dummy_response = prepare_dummy_response(indexes=indexes)
+            self.td.put_experience(data_dict=dummy_response, indexes=indexes, data_status="partial_ready")
             logger.info(f'training start, put first batch')
 
         while iteration < self.train_iters:
@@ -292,12 +297,13 @@ class RayGRPOTrainer(RayBaseTrainer):
                         batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt,
                                                                 self.dataset_additional_keys,
                                                                 add_another_batch=True)
-                        self.td.put_experience(data_dict=batch, indexes=indexes, is_prompt=True)
+                        self.td.put_experience(data_dict=batch, indexes=indexes)
+                        dummy_response = prepare_dummy_response(indexes=indexes)
+                        self.td.put_experience(data_dict=dummy_response, indexes=indexes, data_status="partial_ready")
                 else:
                     batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt,
                                                                     self.dataset_additional_keys)
                     self.td.put_experience(data_dict=batch, indexes=indexes)                                                
-                    # self.td.put_experience(data_dict=batch, indexes=indexes, is_prompt=True)
                 if is_multimodal():
                     self.td.clear_topic(topic="multimodal")
                     self.td.put_experience(batch, indexes=[i for i in range(
@@ -346,7 +352,7 @@ class RayGRPOTrainer(RayBaseTrainer):
                                                               self.tokenizer,
                                                               self.global_batch_size * self.n_samples_per_prompt,
                                                               self.guarantee_order)
-                breakpoint()
+                #breakpoint()
                 metrics_result = self.td.get_metrics()
 
             metrics_result = metrics_post_processing(metrics_result)
@@ -365,7 +371,12 @@ class RayGRPOTrainer(RayBaseTrainer):
             metrics.update("vllm_tps", vllm_tps)
             iteration += 1
             logger.info(metrics.metric, iteration, self.train_iters)
-            self.td.clear_topic()
+            if self.enable_partial_rollout:
+                self.td.refine_topic_for_partial_rollout()
+            else:
+                self.td.clear_topic()
+            if self.enable_partial_rollout:
+                self.td.increment_ages()
             if self.tensorboard is not None:
                 for k, v in metrics.metric.items():
                     self.tensorboard.add_scalar(f"train/{k}", v, iteration)

@@ -4,7 +4,6 @@ import time
 from typing import List, Union
 import time
 import ray
-from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience
 import torch
 from codetiming import Timer
 from torch.utils.data import DataLoader
@@ -14,6 +13,9 @@ from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.utils.tokenizer import BaseTokenizer
 from mindspeed_rl.workers.rule_reward import RuleReward
 from mindspeed_rl.trainer.base import RayBaseTrainer
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
+from mindspeed_rl.trainer.utils.td_mgr import TensorDockManager 
+from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience
 from mindspeed_rl.trainer.utils.compute_utils import compute_advantage, compute_ppo_data_metrics, apply_kl_penalty
 from mindspeed_rl.workers.scheduler.launcher import RayActorGroup
 from mindspeed_rl.utils.loggers import Loggers

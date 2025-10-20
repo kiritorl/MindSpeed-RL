@@ -289,7 +289,7 @@ class ActorHybridWorkerBase(BaseWorker):
         if not self.enable_partial_rollout:
             return False
         topic = "sampling" if self.td.is_running_dapo() else None
-        return self.td.get_update_ready(require_max_age_all_finished=self.rl_config.require_max_age_all_finished, topic=topic)
+        return self.td.get_partial_rollout_stop_signal(require_max_age_all_finished=self.rl_config.require_max_age_all_finished, topic=topic)
 
     @mstx_timer_decorator
     def generate_sequences(self):
@@ -303,7 +303,7 @@ class ActorHybridWorkerBase(BaseWorker):
 
         if self.enable_partial_rollout and (self.rl_config.async_engine or self.iteration == self.megatron_config.train_iters - 1):
             topic = "sampling" if self.td.is_running_dapo() else None
-            incomplete_resp_num = self.td.get_incomplete_response_num.remote(topic=topic)
+            incomplete_resp_num = self.td.get_incomplete_response_num(topic=topic)
             experience_count = int(np.ceil(incomplete_resp_num / self.generate_config.data_parallel_size))
         else:
             experience_count = self.rl_config.actor_rollout_dispatch_size
@@ -318,7 +318,7 @@ class ActorHybridWorkerBase(BaseWorker):
 
         experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
         start_time = time.time()
-        while self.all_consumed(experience_consumer_stage, sorted_indexes, use_vllm=True, is_generate=True) > 0:
+        while self.all_consumed(experience_consumer_stage, sorted_indexes, use_vllm=True, is_generate=True, get_n_samples=not self.enable_partial_rollout) > 0:
             batch_data, index = self.dispatch_transfer_dock_data(
                 experience_consumer_stage,
                 experience_columns,
@@ -326,11 +326,12 @@ class ActorHybridWorkerBase(BaseWorker):
                 tp_size=self.megatron_config.tensor_model_parallel_size,
                 cp_size=self.megatron_config.context_parallel_size,
                 cp_algo=self.megatron_config.context_parallel_algo,
-                indexes=sorted_indexes.pop(0) if self.rl_config.guarantee_order else None,
                 use_vllm=True,
+                indexes=sorted_indexes.pop(0) if self.rl_config.guarantee_order else None,
                 get_n_samples=not self.enable_partial_rollout,
                 enable_partial_rollout=self.enable_partial_rollout,
-                is_generate=True
+                is_generate=True,
+                allow_partial_ready_data = self.enable_partial_rollout,
             )
 
             if batch_data and index:
@@ -338,6 +339,7 @@ class ActorHybridWorkerBase(BaseWorker):
                     logger.info(f"do async generate process.")
                     self.async_generate_process(batch_data, index, pad_token_id)
                 else:
+                    logger.info(f"do sync generate process.")
                     self.sync_generate_process(batch_data, experience_count, index, pad_token_id)
             if self.enable_partial_rollout:
                 torch.distributed.barrier()
@@ -436,16 +438,34 @@ class ActorHybridWorkerBase(BaseWorker):
             outputs['prompt_length'] = batch_data['input_ids_length']
 
         if self.enable_partial_rollout:
-            finish_status = [torch.tensor([0])] * len(responses_length)
+            finish_status = [0] * len(responses_length)
             for idx, _ in enumerate(responses):
-                if responses[idx][-1] == self.tokenizer.eod or \
-                        (prompt_length_data[idx][0] + responses_length[
-                            idx][0] >= self.generate_config.max_model_len) or responses_length[
-                    idx][0] >= self.generate_config.sampling_config["max_tokens"]:
-                    finish_status[idx] = torch.tensor([1])
-            outputs["rollout_completed"] = finish_status
-
-        self.collect_transfer_dock_data(outputs, index, use_vllm=True, is_generate=True, sync=is_multimodal())
+                if (responses[idx][-1] == self.tokenizer.eod 
+                    or (prompt_length_data[idx][0] + responses_length[idx][0]) >= self.generate_config.max_model_len
+                    or responses_length[idx][0] >= self.generate_config.sampling_config["max_tokens"]):
+                    finish_status[idx] = 1
+            finished_idx = [idx for idx, status in enumerate(finish_status) if status == 1]
+            unfinished_idx = [idx for idx, status in enumerate(finish_status) if status == 0]
+            finished_index = [index[idx] for idx in finished_idx]
+            unfinished_index = [index[idx] for idx in unfinished_idx]
+            finished_outputs = {
+                'responses': [responses[idx] for idx in finished_idx],
+                'input_ids': [input_ids_list[idx] for idx in finished_idx],
+                'response_length': [responses_length[idx] for idx in finished_idx]
+            }                
+            unfinished_outputs = {
+                'responses': [responses[idx] for idx in unfinished_idx],
+                'input_ids': [input_ids_list[idx] for idx in unfinished_idx],
+                'response_length': [responses_length[idx] for idx in unfinished_idx]
+            }
+            if finished_index:
+                self.collect_transfer_dock_data(finished_outputs, finished_index, use_vllm=True, is_generate=True, sync=is_multimodal())
+            if unfinished_index:
+                self.collect_transfer_dock_data(unfinished_outputs, unfinished_index, use_vllm=True, is_generate=True, sync=is_multimodal(), data_status="partial_ready")
+                topic = "sampling" if self.td.is_running_dapo() else None
+                self.td.reset_consumer_status(consumer="actor_rollout", topic=topic, indexes=unfinished_index)
+        else:
+            self.collect_transfer_dock_data(outputs, index, use_vllm=True, is_generate=True, sync=is_multimodal())
         MsProbe.save_data({"responses": responses, "prompts": prompts})
 
 
@@ -517,15 +537,34 @@ class ActorHybridWorkerBase(BaseWorker):
                 outputs.pop("input_ids")
 
             if self.enable_partial_rollout:
-                finish_status = [torch.tensor([0])] * len(responses_length)
-                for idx, _ in enumerate(responses):
-                    if responses[idx][-1] == self.tokenizer.eod or \
-                            prompt_length_new[idx][0].to('cpu') + responses_length[
-                        idx][0] >= self.generate_config.max_model_len or responses_length[
-                        idx][0] >= self.generate_config.sampling_config["max_tokens"]:
-                        finish_status[idx] = torch.tensor([1])
-                outputs["rollout_completed"] = finish_status
-            self.collect_transfer_dock_data(outputs, idx_output, use_vllm=True, is_generate=True, sync=is_multimodal())
+                finish_status = [0] * len(responses)
+                for idx, _ in enumerate(responses):                    
+                    if (responses[idx][-1] == self.tokenizer.eod
+                        or (prompt_length_new[idx][0].to('cpu') + responses_length[idx][0]) >= self.generate_config.max_model_len
+                        or responses_length[idx][0] >= self.generate_config.sampling_config["max_tokens"]):
+                        finish_status[idx] = 1
+                finished_idx = [idx for idx, status in enumerate(finish_status) if status == 1]
+                unfinished_idx = [idx for idx, status in enumerate(finish_status) if status == 0]
+                finished_idx_output = [idx_output[idx] for idx in finished_idx]
+                unfinished_idx_output = [idx_output[idx] for idx in unfinished_idx]                
+                finished_outputs = {
+                    'responses': [responses[idx] for idx in finished_idx],
+                    'input_ids': [input_ids_list[idx] for idx in finished_idx],
+                    'response_length': [responses_length[idx] for idx in finished_idx]
+                }                
+                unfinished_outputs = {
+                    'responses': [responses[idx] for idx in unfinished_idx],
+                    'input_ids': [input_ids_list[idx] for idx in unfinished_idx],
+                    'response_length': [responses_length[idx] for idx in unfinished_idx]
+                }
+                if finished_idx_output:
+                    self.collect_transfer_dock_data(finished_outputs, finished_idx_output, use_vllm=True, is_generate=True, sync=is_multimodal())
+                if unfinished_idx_output:
+                    self.collect_transfer_dock_data(unfinished_outputs, unfinished_idx_output, use_vllm=True, is_generate=True, sync=is_multimodal(), data_status="partial_ready")
+                    topic = "sampling" if self.td.is_running_dapo() else None
+                    self.td.reset_consumer_status(consumer="actor_rollout", topic=topic, indexes=unfinished_idx_output)
+            else:
+                self.collect_transfer_dock_data(outputs, idx_output, use_vllm=True, is_generate=True, sync=is_multimodal())
             MsProbe.save_data({"responses": responses, "prompts": prompts})
         self.actor_hybrid.inference_actor.free_cache_engine()
 

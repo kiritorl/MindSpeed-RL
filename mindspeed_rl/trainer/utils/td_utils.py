@@ -311,3 +311,27 @@ def prepare_prompts_experience(
         {"prompt_length": prompt_length, "prompts": prompts}, **add_vals
     )
     return padding_dict_to_tensor_dict(data_dict), indexes
+
+def prepare_dummy_response(indexes: List[int] = None):
+    if not indexes:
+        raise ValueError("No indexes provided for put_dummy_response.")
+
+    dummy_responses = [torch.tensor([-1], dtype=torch.int32) for _ in range(len(indexes))]
+    dummy_response_length = [torch.tensor([0], dtype=torch.int32) for _ in range(len(indexes))]
+    dummy_dict = dict(
+        {"responses": dummy_responses, "response_length": dummy_response_length}
+    )
+
+    return padding_dict_to_tensor_dict(dummy_dict)
+
+def padding_experience_for_dp(experience_batch, indexes, experience_columns, experience_count, dp_size):
+    sample_num = len(indexes)
+    if sample_num < experience_count and sample_num > 0:
+        min_dp_size_multiple = ((sample_num + dp_size - 1) // dp_size) * dp_size
+        indexes_extend = indexes + [-2] * (min_dp_size_multiple - sample_num)
+        for col in experience_columns:
+            for _, _ in enumerate(indexes_extend[sample_num:]):
+                experience_batch[col].append(experience_batch[col][sample_num - 1])
+        indexes = indexes_extend
+
+    return experience_batch, indexes

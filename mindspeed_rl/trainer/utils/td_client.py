@@ -12,7 +12,7 @@ from torch import Tensor
 
 from mindspeed_rl.utils.loggers import Loggers
 from mindspeed_rl.utils.metrics import Metric
-from mindspeed_rl.trainer.utils.td_utils import deserialize_tensor_lists, trans_data_dict_to_experience, serialize_tensor_lists
+from mindspeed_rl.trainer.utils.td_utils import deserialize_tensor_lists, trans_data_dict_to_experience, serialize_tensor_lists, padding_experience_for_dp
 from mindspeed_rl.utils.pad_process import padding_dict_to_tensor_dict, remove_padding_tensor_dict_to_dict
 
 
@@ -63,6 +63,8 @@ class TensorDockClient:
         timeout: float = 5.0,
         metrics: Metric = None,
         topic: str = DEFAULT_TOPIC,
+        max_age: int = 1,
+        GBS_train: int = 0,
     ) -> None:
         """
         Register a topic on the manager and provision per-shard storage.
@@ -74,7 +76,7 @@ class TensorDockClient:
         if not topic:
             raise ValueError("Topic must be non-empty")
         ray.get(self.manager.add_topic.remote(
-            topic, prompts_num, n_samples_per_prompt, experience_columns, experience_consumers, timeout=timeout, metrics=metrics
+            topic, prompts_num, n_samples_per_prompt, experience_columns, experience_consumers, timeout=timeout, metrics=metrics, max_age=max_age, GBS_train=GBS_train
         ))
         self.logger.info(
             f"TD_Client: Created topic '{topic}' with prompts_num={prompts_num}, "
@@ -99,6 +101,13 @@ class TensorDockClient:
         ray.get(self.manager.clear_topic.remote(topic))
         self.logger.info(f"TD_Client: Cleared data for topic '{topic}'.")
 
+    def refine_topic_for_partial_rollout(self, topic: str = DEFAULT_TOPIC):
+        """Clears trained experiences and reorders remaining data for the partial rollout"""
+        if topic is None:
+            topic = DEFAULT_TOPIC
+        ray.get(self.manager.refine_topic_for_partial_rollout.remote(topic))
+        self.logger.info(f"TD_Client: Refined data for topic '{topic}'.")
+
     def clear_and_resize_topic(self, prompts_num: int, n_samples_per_prompt: int, topic: str = DEFAULT_TOPIC) -> None:
         """
         Clear and resize the specified topic. Other parameters (column names, consumers, metrics) are preserved.
@@ -122,6 +131,7 @@ class TensorDockClient:
         indexes: List[int],
         unpad: bool = True,
         topic: str = DEFAULT_TOPIC,
+        data_status: str = "ready",
     ) -> None:
         """
         Store experience data (e.g., model outputs, rewards) in TD.
@@ -170,6 +180,7 @@ class TensorDockClient:
                 "experience_columns": columns,
                 "experience_bytes": sub_experience_bytes,
                 "indexes": idx_subset,
+                "data_status": data_status,
             }
             pickled_payload = pickle.dumps(payload)
 
@@ -191,13 +202,16 @@ class TensorDockClient:
     def get_experience(
         self,
         consumer: str,
-        experience_count: int = None,
         experience_columns: List[str] = None,
+        experience_count: int = None,
         indexes: List[int] = None,
         get_n_samples: bool = True,
         pad: bool = True,
         use_batch_seqlen_balance: bool = False,
         topic: str = DEFAULT_TOPIC,
+        allow_partial_ready_data: bool = False,
+        dp_size: int = 1,
+        require_dp_padding: bool = False,
     ) -> Tuple[Dict[str, Union[Tensor, List[Tensor]]], List[int]]:
         """
         Retrieve experience data from the distributed Transfer Dock.
@@ -234,6 +248,7 @@ class TensorDockClient:
                 self.manager.allocate_shard_for_indexes.remote(
                     topic,
                     consumer,
+                    allow_partial_ready_data,
                     experience_columns,
                     indexes,
                 )
@@ -243,6 +258,7 @@ class TensorDockClient:
                 self.manager.allocate_shard_and_indexes.remote(
                     topic,
                     consumer,
+                    allow_partial_ready_data,
                     experience_columns,
                     experience_count,
                     get_n_samples,
@@ -281,6 +297,9 @@ class TensorDockClient:
             all_indexes.extend(returned)
 
         data_batch = partial_batches
+        # Perform DP padding on data batch and indexes to fit dp_size if required
+        if require_dp_padding:
+            data_batch, all_indexes = padding_experience_for_dp(data_batch, all_indexes, experience_columns, experience_count, dp_size)
         if(pad):
             data_batch = padding_dict_to_tensor_dict(data_batch)
         end_time = time.perf_counter()
@@ -289,13 +308,13 @@ class TensorDockClient:
         ray.get(self.manager.accumulate_timing.remote("get", float(elapsed)))
         return data_batch, all_indexes
 
-    def all_consumed(self, consumer: str, topic: str = DEFAULT_TOPIC) -> bool:
+    def all_consumed(self, consumer: str, topic: str = DEFAULT_TOPIC, get_n_samples: bool = True) -> bool:
         """
         Check if the given consumer has consumed all data in the Transfer Dock.
         """
         if topic is None:
             topic = DEFAULT_TOPIC
-        return ray.get(self.manager.all_consumed.remote(topic, consumer))
+        return ray.get(self.manager.all_consumed.remote(topic, consumer, get_n_samples))
 
     def all_updated(self, column: str, topic: str = DEFAULT_TOPIC) -> bool:
         """
@@ -304,6 +323,16 @@ class TensorDockClient:
         if topic is None:
             topic = DEFAULT_TOPIC
         return ray.get(self.manager.all_updated.remote(topic, column))
+
+    def increment_ages(self, topic: str = DEFAULT_TOPIC):
+        if topic is None:
+            topic = DEFAULT_TOPIC
+        ray.get(self.manager.increment_ages.remote(topic))
+
+    def reset_consumer_status(self, consumer: str, topic: str = DEFAULT_TOPIC, indexes: List[int] = None):
+        if topic is None:
+            topic = DEFAULT_TOPIC
+        return ray.get(self.manager.reset_consumer_status.remote(consumer, topic, indexes))
 
     def reset_all(self):
         """Fully reset TD back to post-__init__ state: drop all topics/tables and reset manager state."""
@@ -362,6 +391,20 @@ class TensorDockClient:
         if topic is None:
             topic = DEFAULT_TOPIC
         return ray.get(self.manager.get_max_len.remote(topic))
+
+    def get_partial_rollout_stop_signal(
+        self,
+        require_max_age_all_finished: bool = True,
+        topic: str = DEFAULT_TOPIC
+    ) -> bool:
+        if topic is None:
+            topic = DEFAULT_TOPIC
+        return ray.get(self.manager.get_partial_rollout_stop_signal.remote(require_max_age_all_finished, topic))
+
+    def get_incomplete_response_num(self, topic: str = DEFAULT_TOPIC) -> int:
+        if topic is None:
+            topic = DEFAULT_TOPIC
+        return ray.get(self.manager.get_incomplete_response_num.remote(topic))
 
 def get_tensordock_client(name: str = "TensorDockManager") -> TensorDockClient:
     """
