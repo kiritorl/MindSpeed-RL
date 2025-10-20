@@ -112,7 +112,7 @@ generate:
 
 ## Eplb_map Generate 使用说明
 
-本功能基于每一层的 **token 到 expert 的分配情况**，通过Deepseek开源的**EPLB策略**，生成 **冗余专家映射表**，实现更合理的专家分布。
+本功能基于每一层的 **token 到 expert 的分配情况**，通过DeepSeek开源的**EPLB策略**，生成 **冗余专家映射表**，实现更合理的专家分布。
 
 ---
 
