@@ -6,7 +6,7 @@ import ray
 
 from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.trainer.utils.td_mgr import TensorDockManager
-from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience
+from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience, prepare_dummy_response
 from mindspeed_rl.utils.tokenizer import BaseTokenizer
 from mindspeed_rl.workers.dynamic_sampling import DynamicSampling
 from mindspeed_rl.workers.rule_reward import RuleReward
@@ -118,22 +118,14 @@ class RayDAPOTrainer(RayBaseTrainer):
         self.td_mgr = TensorDockManager.remote(nums_td_data, base_port)
         ray.get(self.td_mgr.init_ready.remote())
         self.td = get_tensordock_client()
-        '''
-          # TODO: self.actor_worker.skip_actor_log_prob
-       consumer -> actor_train 
-       if skip_actor_log_prob:
-            experience_columns.remove('old_log_prob')
-       if self.megatron_config.stage == "ray_dapo":
-           experience_columns = ['responses', 'advantages', 'old_log_prob', 'input_ids', 'response_length', 'prompt_length']
-           
-               if self.megatron_config.stage == "ray_dapo":
+
+        if self.megatron_config.stage == "ray_dapo":
             experience_columns = ['responses', 'advantages', 'old_log_prob', 'input_ids', 'response_length', 'prompt_length']
         else:
             experience_columns = ['responses', 'advantages', 'old_log_prob', 'ref_log_prob', 'input_ids', 'response_length', 'prompt_length']
-
+        
         if is_multimodal():
             experience_columns.extend(['attention_mask', 'position_ids'])
-        '''
 
         if self.should_filter:
             self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt,
@@ -184,11 +176,17 @@ class RayDAPOTrainer(RayBaseTrainer):
             if index_list:
                 batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys,
                                                         indexes=index_list, add_another_batch=add_another_batch)
-                self.td.put_experience(data_dict=batch, indexes=indexes, is_prompt=True, topic="sampling")
+                self.td.put_experience(data_dict=batch, indexes=indexes, topic="sampling")
+                if self.enable_partial_rollout:
+                    dummy_response = prepare_dummy_response(indexes=indexes)
+                    self.td.put_experience(data_dict=dummy_response, indexes=indexes, topic="sampling", data_status="partial_ready") 
         else:
             batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys,
                                                     add_another_batch=add_another_batch)
-            self.td.put_experience(data_dict=batch, indexes=indexes, is_prompt=True)
+            self.td.put_experience(data_dict=batch, indexes=indexes)
+            if self.enable_partial_rollout:
+                dummy_response = prepare_dummy_response(indexes=indexes)
+                self.td.put_experience(data_dict=dummy_response, indexes=indexes, data_status="partial_ready") 
 
     def fit(self, data_loader):
         """
@@ -305,7 +303,12 @@ class RayDAPOTrainer(RayBaseTrainer):
             if iteration % self.save_interval == 0 or iteration == self.train_iters:
                 self.save_checkpoint(iteration)
 
-            self.td.clear_topic()
+            if self.enable_partial_rollout:
+                self.td.refine_topic_for_partial_rollout(topic="sampling") if self.should_filter else self.td.refine_topic_for_partial_rollout()
+            else:
+                self.td.clear_topic(topic="sampling") if self.should_filter else self.td.clear_topic()
+            if self.enable_partial_rollout:
+                self.td.increment_ages(topic="sampling") if self.should_filter else self.td.increment_ages()
             if self.should_filter:
                 logger.info(f"dapo fit clear")
                 # 刷新current train prompt num, 和filter_groups_train_batch_size比较

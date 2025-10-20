@@ -42,8 +42,9 @@ class RuleReward(object):
                     experience_consumer_stage,
                     experience_count=experience_count,
                     indexes=sorted_indexes.pop(0) if self.rl_config.guarantee_order else None,
-                    get_n_samples=True
-                )# cpu数据
+                    get_n_samples=True,
+                    topic=topic,
+            )  # cpu数据
             batch_data = remove_padding_tensor_dict_to_dict(batch_data)
             if batch_data and index:
                 batch_data = pad_experience(batch_data, pad_token_id) # multiple, tp_size
@@ -78,9 +79,9 @@ class RuleReward(object):
                         output["metric_for_dapo"] = metric
                     logger.info("finish compute scores")
                     output = padding_dict_to_tensor_dict(output)
-                    cur_td.put_experience(data_dict=output, indexes=index)
+                    self.td.put_experience(data_dict=output, indexes=index, topic=topic)
                 else:
-                    batch_mm_data = self.td.get_experience(experience_consumer_stage, index, "multimodal")
+                    batch_mm_data = self.td.get_experience(consumer=experience_consumer_stage, indexes=index, topic="multimodal")
                     batch_data.update(batch_mm_data)
 
                     reward_tensor = torch.zeros((batch_data['responses'].size(0), 1), dtype=torch.float32)
