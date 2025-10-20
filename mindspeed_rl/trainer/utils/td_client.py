@@ -320,8 +320,14 @@ class TensorDockClient:
             topic = DEFAULT_TOPIC
         return ray.get(self.manager.get_metrics.remote(topic))
 
-    def prefetch_request_index(self, experience_num, topic=DEFAULT_TOPIC):
+    def get_incomplete_response_num(self, topic:str = DEFAULT_TOPIC ):
+        return ray.get(self.manager.get_incomplete_response_num(topic))
+
+    def prefetch_request_index(self, experience_num, topic= DEFAULT_TOPIC):
         return ray.get(self.manager.prefetch_request_index.remote(experience_num, topic))
+
+    def get_cur_index(self, topic:str = DEFAULT_TOPIC):
+        return ray.get(self.manager.get_cur_index.remote(topic))
 
     def update_metrics(self, key: str = "", value=None, cumulate: bool = False, topic: str = DEFAULT_TOPIC):
         """Update metrics for a topic."""

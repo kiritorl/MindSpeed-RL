@@ -446,6 +446,7 @@ class BaseWorker(BaseRayWorker, ABC):
         batch_data = {}
         batch_data_length = {}
         batch_mm_data = {}
+        topic = None
         if server_flag:
             if self.td.is_running_dapo() and is_generate:
                 topic = "sampling"
@@ -462,7 +463,7 @@ class BaseWorker(BaseRayWorker, ABC):
                 batch_data, index = self.td.get_experience(experience_consumer_stage, experience_columns=experience_columns,
                                              experience_count=experience_count, indexes=indexes,
                                              get_n_samples=get_n_samples,
-                                             use_batch_seqlen_balance=self.rl_config.use_dp_batch_balance)  # cpu数据
+                                             use_batch_seqlen_balance=self.rl_config.use_dp_batch_balance, topic=topic)  # cpu数据
             batch_data = remove_padding_tensor_dict_to_dict(batch_data)
             if not index:  # 判断是否取出数据，未取出数据为-1
                 index = [-1] * experience_count

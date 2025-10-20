@@ -61,6 +61,7 @@ class TopicMeta:
         self.consumer_columns = {}
         self.prefetch_request_index_lock = threading.Lock()
         self.cur_index = 0
+        self.rollout_completed = torch.zeros(self.max_len, dtype=torch.int32)
 
         self.experience_consumer_status = {
             cons: torch.zeros(self.max_len, dtype=torch.int32) for cons in self.experience_consumers
@@ -144,6 +145,9 @@ class TensorDockManager:
     def get_columns(self, topic, consumer) -> List[str]:
         return self.topics[topic].consumer_columns[consumer]
 
+    def get_cur_index(self,topic: str):
+        return self.topics[topic].cur_index
+
     def prefetch_request_index(self, experience_num, topic):
         """
 
@@ -153,11 +157,12 @@ class TensorDockManager:
         Returns: request index list.
 
         """
-        if self.topics[topic].cur_index >= self.topics[topic].max_len:
+        meta_data = self.topics[topic]
+        if meta_data.cur_index >= meta_data.max_len:
             return None
-        with self.topics[topic].prefetch_request_index_lock:
-            request_index = list(range(self.topics[topic].cur_index, min(self.topics[topic].cur_index + experience_num, self.topics[topic].max_len)))
-            self.topics[topic].cur_index += experience_num
+        with meta_data.prefetch_request_index_lock:
+            request_index = list(range(meta_data.cur_index, min(meta_data.cur_index + experience_num, meta_data.max_len)))
+            meta_data.cur_index += experience_num
         return request_index
         
     def add_topic(
@@ -227,6 +232,7 @@ class TensorDockManager:
             cons: torch.zeros(meta.max_len, dtype=torch.int32) for cons in meta.experience_consumers
         }
 
+        meta.cur_index = 0
         if meta.metrics is not None:
             meta.metrics.reset()
 
@@ -242,6 +248,7 @@ class TensorDockManager:
         experience_columns = old_meta.experience_columns
         experience_consumers = old_meta.experience_consumers
         metrics = old_meta.metrics
+        old_meta.cur_index = 0
         # Delete existing topic
         self.delete_topic(topic)
         # Add new topic with updated sizes
@@ -671,6 +678,10 @@ class TensorDockManager:
             if lo <= global_index < hi:
                 return i
         return None
+    
+    def get_incomplete_response_num(self, topic:str):
+        incomplete_response_num = self.topics[topic].experience_data_status['prompts'].sum() - self.topics[topic].rollout_completed.sum()
+        return incomplete_response_num
 
     def get_max_len(self, topic: str) -> int:
         meta = self.topics[topic]

@@ -147,18 +147,11 @@ class RayDAPOTrainer(RayBaseTrainer):
             "dapo_metrics" : ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length"],
         }
 
-        if self.should_filter:
-            # TODO: max_age, GBS_train
-            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers)
-            # TODO: max_age, GBS_train
-            self.td.add_topic(self.td_max_len, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers, topic="sampling")
+        if self.enable_partial_rollout :
+            consumer_columns["actor_rollout"].extend(["responses", "response_length", "age"])
 
-            for sampling in self.dynamic_sampling_list:
-                sampling.init_transfer_dock.remote()
-        else:
-            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers)
-
-            if is_multimodal() :
+        mm_experience_consumers = []
+        if is_multimodal(): 
                 consumer_columns["actor_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
                 consumer_columns["ref_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
                 consumer_columns["actor_train"].extend(["attention_mask", "position_ids"])
@@ -168,8 +161,6 @@ class RayDAPOTrainer(RayBaseTrainer):
                     'video_num']
                 mm_experience_consumers = experience_consumers
 
-                self.td.add_topic(
-                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal")
                 mm_consumer_columns = {
                     "actor_rollout" : ["image", "image_shape", "image_num", "video", "video_shape", "video_fps",
                         "video_num"],
@@ -186,11 +177,29 @@ class RayDAPOTrainer(RayBaseTrainer):
                     mm_consumer_columns["ref_log_prob"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
                     mm_consumer_columns["actor_train"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
 
-                self.td.register_consumer_columns_mapping(mm_consumer_columns, "multimodal")
+        if self.should_filter:
+            # TODO: max_age, GBS_train
+            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers)
+            # TODO: max_age, GBS_train
+            self.td.add_topic(self.td_max_len, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers, topic="sampling")
 
-        if self.enable_partial_rollout :
-            consumer_columns["actor_rollout"].extend(["responses", "response_length", "age"])
+            if is_multimodal():
+                self.td.add_topic(
+                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal")
+                self.td.add_topic(
+                        prompts_num=self.global_batch_size, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal_sampling")
+
+            for sampling in self.dynamic_sampling_list:
+                sampling.init_transfer_dock.remote()
+        else:
+            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers)
+            if is_multimodal():
+                self.td.add_topic(
+                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal") 
+
         self.td.register_consumer_columns_mapping(consumer_columns)
+        if is_multimodal():
+                self.td.register_consumer_columns_mapping(mm_consumer_columns, "multimodal")
         self.actor_worker.sync_init_transfer_dock()
         if self.ref_worker:
             self.ref_worker.sync_init_transfer_dock()
@@ -212,16 +221,22 @@ class RayDAPOTrainer(RayBaseTrainer):
 
     def put_experience_data(self, batch, data_num, add_another_batch):
         if self.should_filter:
-            self.td.clear_topic(consumer='dynamic_sampling',topic="sampling")
+            self.td.clear_topic(topic="sampling")
             index_list = self.td.prefetch_request_index(data_num, topic="sampling")
             if index_list:
+                if is_multimodal():
+                    self.td.clear_topic(topic="multimodal_sampling")
+                    self.td.put_experience(data_dict=batch, indexes=[i for i in range(len(batch['prompts']) * self.n_samples_per_prompt)], topic="multimodal_sampling")
                 batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys,
                                                         indexes=index_list, add_another_batch=add_another_batch)
-                self.td.put_experience(data_dict=batch, indexes=indexes, is_prompt=True, topic="sampling")
+                self.td.put_experience(data_dict=batch, indexes=indexes, topic="sampling")
         else:
+            if is_multimodal():
+                self.td.clear_topic(topic="multimodal")
+                self.td.put_experience(data_dict=batch, indexes=[i for i in range(len(batch['prompts']) * self.n_samples_per_prompt)], topic="multimodal")
             batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys,
                                                     add_another_batch=add_another_batch)
-            self.td.put_experience(data_dict=batch, indexes=indexes, is_prompt=True)
+            self.td.put_experience(data_dict=batch, indexes=indexes)
 
     def fit(self, data_loader):
         """
@@ -374,7 +389,6 @@ class RayDAPOTrainer(RayBaseTrainer):
 
         start_adv_time = time.time()
         compute_advantage_ref = compute_advantage.options(num_cpus=self.num_cpus_for_local_task).remote(
-            self.transfer_dock,
             self.gamma,
             self.lam,
             adv_estimator=self.adv_estimator,
