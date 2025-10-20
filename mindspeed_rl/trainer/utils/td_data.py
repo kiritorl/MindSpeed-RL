@@ -80,18 +80,26 @@ class TensorDockShard:
             del self.tables[topic]
         #    self.logger.info(f"TD_DATA[{self.shard_id}]: Removed table for topic '{topic}'")
 
-    def clear_experience_table(self, topic: str):
+    def clear_experience_table(self, topic: str, indexes: List[int] = None):
         """Clear stored experiences for a single topic in this shard."""
         # NOTE: storage shape (max_len/columns) is preserved.
         if topic in self.tables:
             tbl = self.tables[topic]
-            tbl.data = {col: [None] * tbl.max_len for col in tbl.experience_columns}
-            # self.logger.info(f"TD_DATA[{self.shard_id}]: Cleared topic '{topic}'.")
-        else:
-            # Be explicit; manager checks should normally prevent this.
-            raise ValueError(f"Unknown topic '{topic}'")
+            if indexes is None:
+                tbl.data = {col: [None] * tbl.max_len for col in tbl.experience_columns}
+            else:
+                for col in tbl.experience_columns:
+                    for idx in indexes:
+                        tbl.data[col][idx] = None
 
-    
+    def reorder_experience_table(self, topic: str, new_order: List[int]):
+        """Clear stored experiences for a single topic in this shard."""
+        # NOTE: storage shape (max_len/columns) is preserved.
+        if topic in self.tables:
+            tbl = self.tables[topic]
+            for col, col_list in tbl.data.items():
+                tbl.data[col] = [col_list[i] for i in new_order]
+
     def get_endpoint(self) -> str:
         """Return the connection endpoint (address:port) for this data shard."""
         return self.endpoint
@@ -140,6 +148,7 @@ class TensorDockShard:
                             payload["experience_columns"],
                             deserialize_tensor_lists(payload["experience_bytes"]),
                             payload["indexes"],
+                            payload["data_status"],
                         )
                         self.router.send_multipart([identity, b"ACK"])
                     except Exception as e:
@@ -153,7 +162,8 @@ class TensorDockShard:
         topic: str,
         experience_columns: List[str],
         experience: List[List[Tensor]],
-        indexes: List[int]
+        indexes: List[int],
+        data_status: str,
     ) -> None:
         """
         Core insertion of experience data into this shard at the specified global indexes.
@@ -188,7 +198,7 @@ class TensorDockShard:
                 tbl.data[col][local_idx] = val
         # 6. Notify manager of updated columns
         try:
-            ray.get(self.manager.update_data_status.remote(topic, indexes, experience_columns))
+            ray.get(self.manager.update_data_status.remote(topic, indexes, experience_columns, data_status))
         except Exception as e:
             self.logger.info(f"TD_DATA[{self.shard_id}]: update_data_status failed: {e}")
 
