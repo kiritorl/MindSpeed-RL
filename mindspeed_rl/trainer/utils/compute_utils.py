@@ -62,7 +62,7 @@ class FixedKLController:
 @ray.remote
 def apply_kl_penalty(td, experience_count, global_batch_size, guarantee_order, tokenizer, kl_ctrl: AdaptiveKLController, penalty="kl"):
     experience_consumer_stage = "compute_kl"
-    experience_columns = ["old_log_prob", "ref_log_prob", "responses", "rm_scores", "response_length"]
+    experience_columns = td.get_columns(consumer=experience_consumer_stage)
     pad_token_id = tokenizer.pad if tokenizer.pad is not None else tokenizer.eod
     sorted_indexes = get_current_dp_range_indexes(experience_count=experience_count,
                                                   assign_batch_size=global_batch_size) if guarantee_order else None
@@ -363,11 +363,10 @@ def compute_dapo_data_metrics(
     pad_token_id = tokenizer.pad if tokenizer.pad is not None else tokenizer.eod
     sorted_indexes = get_current_dp_range_indexes(experience_count=experience_count,
                                                   assign_batch_size=global_batch_size) if guarantee_order else None
-    while not ray.get(td.all_consumed.remote(experience_consumer_stage)):
-        batch, index = ray.get(
-            td.get_experience.remote(experience_consumer_stage, experience_columns, experience_count,
+    while not td.all_consumed(experience_consumer_stage):
+        batch, index = td.get_experience(experience_consumer_stage, experience_columns=experience_columns, experience_count=experience_count,
                                      indexes=sorted_indexes.pop(0) if guarantee_order else None)
-        )
+        
         batch = remove_padding_tensor_dict_to_dict(batch)
         if batch and index:
             batch = pad_experience(batch, pad_token_id) # multiple, tp_size
@@ -409,23 +408,14 @@ def compute_ppo_data_metrics(
         Dictionary containing various metric values
     """
     experience_consumer_stage = "ppo_metrics"
-    experience_columns = [
-        "rm_scores",
-        "responses",
-        "advantages",
-        "returns",
-        "prompt_length",
-        "response_length",
-        "values",
-    ]
+    experience_columns = td.get_columns(consumer=experience_consumer_stage)
     pad_token_id = tokenizer.pad if tokenizer.pad is not None else tokenizer.eod
     sorted_indexes = get_current_dp_range_indexes(experience_count=experience_count,
                                                   assign_batch_size=global_batch_size) if guarantee_order else None
-    while not ray.get(td.all_consumed.remote(experience_consumer_stage)):
-        batch, index = ray.get(
-            td.get_experience.remote(experience_consumer_stage, experience_columns, experience_count,
+    while not td.all_consumed(experience_consumer_stage):
+        batch, index = td.get_experience(experience_consumer_stage, experience_columns=experience_columns, experience_count=experience_count,
                                      indexes=sorted_indexes.pop(0) if guarantee_order else None)
-        )
+        
         batch = remove_padding_tensor_dict_to_dict(batch)
         if batch and index:
             batch = pad_experience(batch, pad_token_id)

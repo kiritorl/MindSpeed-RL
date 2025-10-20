@@ -126,7 +126,8 @@ class CriticWorkerBase(BaseWorker):
         self.critic_offloader.onload_param()
 
         experience_consumer_stage = 'critic_compute_values'
-        experience_columns = ['input_ids', 'prompt_length', "responses", "response_length"]
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
+        # experience_columns = ['input_ids', 'prompt_length', "responses", "response_length"]
         experience_count = self.rl_config.critic_value_dispatch_size
 
         sorted_indexes = self.get_dp_range_indexes(
@@ -192,9 +193,10 @@ class CriticWorkerBase(BaseWorker):
         self.args.curr_iteration = self.iteration
 
         experience_consumer_stage = 'critic_train'
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
 
-        experience_columns = ['responses', 'advantages', 'values', 'returns',
-                             'input_ids', 'response_length', 'prompt_length']
+        # experience_columns = ['responses', 'advantages', 'values', 'returns',
+        #                      'input_ids', 'response_length', 'prompt_length']
 
         experience_count = self.rl_config.critic_update_dispatch_size
         

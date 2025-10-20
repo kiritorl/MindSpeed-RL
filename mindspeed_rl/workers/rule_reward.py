@@ -37,9 +37,11 @@ class RuleReward(object):
         pad_token_id = self.tokenizer.pad if self.tokenizer.pad else self.tokenizer.eod
         topic = "sampling" if self.td.is_running_dapo() else None
 
+        experience_columns = self.td.get_columns(experience_consumer_stage)
         while not self.td.all_consumed(experience_consumer_stage, topic=topic):
             batch_data, index = self.td.get_experience(
                     experience_consumer_stage,
+                    experience_columns=experience_columns,
                     experience_count=experience_count,
                     indexes=sorted_indexes.pop(0) if self.rl_config.guarantee_order else None,
                     get_n_samples=True,

@@ -197,11 +197,8 @@ class ActorHybridWorkerBase(BaseWorker):
         start_sharding_enter_train = time.time()
         self.sharding_manager.enter_train_mode()
         sharding_train_interval = time.time() - start_sharding_enter_train
-
         self.args.curr_iteration = self.iteration
-
         experience_consumer_stage = 'actor_train'
-
         experience_count = (
             self.megatron_config.global_batch_size // self.parallel_state.get_data_parallel_world_size()
         )
@@ -213,6 +210,9 @@ class ActorHybridWorkerBase(BaseWorker):
             )
 
         experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
+        if self.megatron_config.stage == "ray_dapo" :
+            experience_columns.remove('ref_log_prob')
+
         if skip_actor_log_prob:
             experience_columns.remove('old_log_prob')
 

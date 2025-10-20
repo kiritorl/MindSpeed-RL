@@ -461,6 +461,7 @@ class BaseWorker(BaseRayWorker, ABC):
         batch_data = {}
         batch_data_length = {}
         batch_mm_data = {}
+        topic = None
         if server_flag:
             if self.td.is_running_dapo() and is_generate:
                 topic = "sampling"
