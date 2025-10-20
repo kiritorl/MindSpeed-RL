@@ -134,7 +134,7 @@ class RayPPOTrainer(RayBaseTrainer):
                     experience_consumers.append(consumer)
 
         self.td.add_topic(
-                prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=experience_columns,timeout=500.0, experience_consumers=experience_consumers, metrics=self.metrics, # topic = DEFAULT_TOPIC
+                prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers, metrics=self.metrics, # topic = DEFAULT_TOPIC
         )
         consumer_columns = {
             "actor_rollout" : ['prompts', 'prompt_length'],

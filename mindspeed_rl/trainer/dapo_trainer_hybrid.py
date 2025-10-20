@@ -179,23 +179,23 @@ class RayDAPOTrainer(RayBaseTrainer):
 
         if self.should_filter:
             # TODO: max_age, GBS_train
-            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers)
+            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers)
             # TODO: max_age, GBS_train
-            self.td.add_topic(self.td_max_len, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers, topic="sampling")
+            self.td.add_topic(self.td_max_len, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers, topic="sampling")
 
             if is_multimodal():
                 self.td.add_topic(
-                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal")
+                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns,timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal")
                 self.td.add_topic(
-                        prompts_num=self.global_batch_size, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal_sampling")
+                        prompts_num=self.global_batch_size, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns,timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal_sampling")
 
             for sampling in self.dynamic_sampling_list:
                 sampling.init_transfer_dock.remote()
         else:
-            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, experience_consumers=experience_consumers)
+            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers)
             if is_multimodal():
                 self.td.add_topic(
-                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal") 
+                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns,timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal") 
 
         self.td.register_consumer_columns_mapping(consumer_columns)
         if is_multimodal():
