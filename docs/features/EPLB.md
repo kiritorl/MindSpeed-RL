@@ -198,7 +198,7 @@ python  mindspeed_rl/workers/eplb/eplb_generate_map_ds.py \
 
 1. 运行方式
     ```
-    bash examples\eplb\eplb.sh
+    bash examples/eplb/eplb.sh
     ```
 2. 生成JSON文件： `output_path` 
 3. 文件中保存了 **每个层上** expert在**每个rank上**的映射情况。
@@ -250,7 +250,7 @@ expert_map_path: /file/to/save
 
 运行脚本：
 ```bash
-bash examples\eplb\grpo_trainer_deepseek_r1_671b_eplb.sh
+bash examples/eplb/grpo_trainer_deepseek_r1_671b_eplb.sh
 ```
 ---
 
