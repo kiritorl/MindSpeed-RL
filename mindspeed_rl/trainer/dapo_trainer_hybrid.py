@@ -361,10 +361,8 @@ class RayDAPOTrainer(RayBaseTrainer):
 
             if self.enable_partial_rollout:
                 self.td.refine_topic_for_partial_rollout(topic="sampling") if self.should_filter else self.td.refine_topic_for_partial_rollout()
-            else:
-                self.td.clear_topic(topic="sampling") if self.should_filter else self.td.clear_topic()
-            if self.enable_partial_rollout:
                 self.td.increment_ages(topic="sampling") if self.should_filter else self.td.increment_ages()
+            self.td.clear_topic()
             if self.should_filter:
                 logger.info(f"dapo fit clear")
                 # 刷新current train prompt num, 和filter_groups_train_batch_size比较
