@@ -22,6 +22,7 @@ from mindspeed_rl.utils.loggers import Loggers
 from mindspeed_rl.utils.metrics import Metric
 from mindspeed_rl.utils.utils import metrics_post_processing, compute_tps, metrics_sort
 
+
 class RayPPOTrainer(RayBaseTrainer):
     """
     RayPPOTrainer class. This trainer runs on the driver process on a single CPU/GPU node.
@@ -108,8 +109,7 @@ class RayPPOTrainer(RayBaseTrainer):
         self.transfer_dock_init()
 
     def transfer_dock_init(self):
-        
-        #TODO get *nums_td_data* and *base_port* from the config file
+        # get *nums_td_data* and *base_port* from the config file
         nums_td_data = 1
         base_port = None
 
@@ -134,30 +134,30 @@ class RayPPOTrainer(RayBaseTrainer):
                     experience_consumers.append(consumer)
 
         self.td.add_topic(
-                prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers, metrics=self.metrics, # topic = DEFAULT_TOPIC
+                prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=experience_columns, timeout=300.0, experience_consumers=experience_consumers, metrics=self.metrics, # topic = DEFAULT_TOPIC
         )
         consumer_columns = {
-            "actor_rollout" : ['prompts', 'prompt_length'],
-            "actor_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
+            "actor_rollout": ['prompts', 'prompt_length'],
+            "actor_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
             "compute_kl": ["old_log_prob", "ref_log_prob", "responses", "rm_scores", "response_length"],
-            "critic_train":  ["responses", "advantages", "values", "returns",
+            "critic_train": ["responses", "advantages", "values", "returns",
                              "input_ids", "response_length", "prompt_length"],
-            "critic_compute_values":  ['input_ids', 'prompt_length', "responses", "response_length"],
-            "ref_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
-            "actor_train" : ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length",
+            "critic_compute_values": ['input_ids', 'prompt_length', "responses", "response_length"],
+            "ref_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
+            "actor_train": ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length",
                 "prompt_length"],
-            "rule_reward" : ["prompts", "responses", "response_length",
+            "rule_reward": ["prompts", "responses", "response_length",
                 *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
-            "reward_scores" : ["input_ids", "prompt_length", "responses", "response_length",
+            "reward_scores": ["input_ids", "prompt_length", "responses", "response_length",
                 *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
-            "ppo_metrics" : ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length","values"],
+            "ppo_metrics": ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length", "values"],
         }
 
-        if self.adv_estimator == "gae" :
+        if self.adv_estimator == "gae":
             consumer_columns["compute_advantage"] = ["values", "responses", "token_level_rewards", "response_length"]
-            if not self.use_kl_in_reward :
+            if not self.use_kl_in_reward:
                 consumer_columns["compute_advantage"] = ["values", "responses", "rm_scores", "response_length"]
-        else :
+        else:
             consumer_columns["compute_advantage"] = ["responses", "rm_scores", "response_length"]
 
         self.td.register_consumer_columns_mapping(consumer_columns)

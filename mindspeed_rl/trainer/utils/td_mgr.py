@@ -1,11 +1,11 @@
 # td_mgr.py
-import ray
 import threading
+from typing import List, Dict, Optional
 import torch
 import time
 from torch import Tensor
-from typing import List, Dict, Optional
 from dataclasses import dataclass, field
+import ray
 
 from mindspeed_rl.utils.loggers import Loggers
 from mindspeed_rl.utils.metrics import Metric
@@ -62,7 +62,8 @@ class TopicMeta:
             running += self.per_shard_max_len_list[i]
 
         self.experience_data_status = {
-            col: torch.zeros(self.max_len, dtype=torch.int32) for col in self.experience_columns
+            col: torch.zeros(self.max_len, dtype=torch.int32) 
+            for col in self.experience_columns
         }
         self.consumer_columns = {}
         self.prefetch_request_index_lock = threading.Lock()
@@ -70,11 +71,14 @@ class TopicMeta:
         self.rollout_completed = torch.zeros(self.max_len, dtype=torch.int32)
 
         self.experience_consumer_status = {
-            cons: torch.zeros(self.max_len, dtype=torch.int32) for cons in self.experience_consumers
+            cons: torch.zeros(self.max_len, dtype=torch.int32) 
+            for cons in self.experience_consumers
         }
         self.consumer_sampling_lock = {
-            key: threading.Lock() for key in self.experience_consumers
+            key: threading.Lock() 
+            for key in self.experience_consumers
         }
+
 
 @ray.remote(max_concurrency=100, num_cpus=10, name="TensorDockManager")
 class TensorDockManager:
@@ -99,7 +103,6 @@ class TensorDockManager:
             "actor_train": ["prompt_length", "response_length"]
         }
 
-        #TODO: 以下是检测所有Ray结点，并依此尽量分散放置TD_DATA来避免TD_DATA都在同一个物理节点上，可以替换为指定放置
         all_nodes = [node for node in ray.nodes() if node["Alive"]]
         target_node_ips = [
             node["NodeManagerAddress"]
@@ -145,13 +148,13 @@ class TensorDockManager:
     def register_consumer_columns_mapping(
             self,
             columns_dict: Dict[str, List[str]],
-            topic) -> None :
+            topic) -> None:
         self.topics[topic].consumer_columns = columns_dict
 
     def get_columns(self, topic, consumer) -> List[str]:
         return self.topics[topic].consumer_columns[consumer]
 
-    def get_cur_index(self,topic: str):
+    def get_cur_index(self, topic: str):
         return self.topics[topic].cur_index
 
     def prefetch_request_index(self, experience_num, topic):
@@ -236,10 +239,12 @@ class TensorDockManager:
         for actor in self.data_actors:
             ray.get(actor.clear_experience_table.remote(topic=topic))
         meta.experience_data_status = {
-            col: torch.zeros(meta.max_len, dtype=torch.int32) for col in meta.experience_columns
+            col: torch.zeros(meta.max_len, dtype=torch.int32) 
+            for col in meta.experience_columns
         }
         meta.experience_consumer_status = {
-            cons: torch.zeros(meta.max_len, dtype=torch.int32) for cons in meta.experience_consumers
+            cons: torch.zeros(meta.max_len, dtype=torch.int32) 
+            for cons in meta.experience_consumers
         }
 
         meta.cur_index = 0
@@ -541,7 +546,7 @@ class TensorDockManager:
                     dim=1
                 ).int()
             data_ready_indexes = torch.all(
-                torch.stack([experience_data_status_n_samples[col] == 1 for col in experience_columns]),
+                 torch.stack([experience_data_status_n_samples.get(col, torch.zeros_like(experience_data_status_n_samples[experience_columns[0]])) == 1 for col in experience_columns]),
                 dim=0
             )
  
@@ -556,7 +561,8 @@ class TensorDockManager:
                 group_represent = [i * step for i in range(meta.prompts_num)]                
                 group_ages = meta.ages[group_represent]
                 sorted_usable_indexes = [
-                    idx for idx, _ in sorted(
+                    idx
+                    for idx, _ in sorted(
                         zip(usable_indexes, group_ages[usable_indexes]),
                         key=lambda x: x[1],
                         reverse=True
@@ -862,7 +868,7 @@ class TensorDockManager:
                 return i
         return None
     
-    def get_incomplete_response_num(self, topic:str):
+    def get_incomplete_response_num(self, topic: str):
         incomplete_response_num = self.topics[topic].experience_data_status['prompts'].sum() - self.topics[topic].rollout_completed.sum()
         return incomplete_response_num
 
@@ -935,15 +941,13 @@ class TensorDockManager:
                 needed_indexes.append(int(idx.item()))
 
         # 2) Prefetch via RPC into local experience_data
-        #    experience_data[col][gi] = Tensor
         experience_data = {}
         for key in seq_len_columns:
             experience_data[key] = {}
             # fetch in the same order as needed_indexes to preserve alignment
             vals = self._fetch_column_values(topic, key, needed_indexes)
             # stitch into a dict keyed by global index
-            for i in range(len(needed_indexes)):
-                gi = needed_indexes[i]
+            for i, gi in enumerate(needed_indexes):
                 experience_data[key][gi] = vals[i]
 
         # 3) Build seq_len_list
@@ -955,7 +959,7 @@ class TensorDockManager:
                 total_len = 0
                 for addition in range(nsp):
                     for key in seq_len_columns:
-                        total_len += experience_data[key][idx_val * nsp + addition].item()
+                        total_len += experience_data.get(key, {}).get(idx_val * nsp + addition, 0).item()
                 seq_len_list.append(total_len)
         else:
             seq_len_list = []
@@ -992,9 +996,9 @@ class TensorDockManager:
             for key in experience_columns:
                 experience_data[key] = {}
                 vals = self._fetch_column_values(topic, key, needed_indexes)
-                for i in range(len(needed_indexes)):
-                    gi = needed_indexes[i]
+                for i, gi in enumerate(needed_indexes):
                     experience_data[key][gi] = vals[i]
+
 
             seq_len = torch.tensor(
                 [

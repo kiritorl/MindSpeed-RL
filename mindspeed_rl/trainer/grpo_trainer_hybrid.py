@@ -3,12 +3,12 @@ import copy
 import time
 from typing import List, Union, Dict
 import time
-import ray
-from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience, prepare_dummy_response
 import torch
+import ray
 from codetiming import Timer
 from torch.utils.data import DataLoader
 
+from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience, prepare_dummy_response
 from mindspeed_rl.trainer.utils.td_mgr import TensorDockManager
 from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.utils.tokenizer import BaseTokenizer
@@ -106,8 +106,7 @@ class RayGRPOTrainer(RayBaseTrainer):
         self.set_actor_log_prob_skip_flag()
 
     def transfer_dock_init(self):
-        
-        #TODO get *nums_td_data* and *base_port* from the config file
+        #get *nums_td_data* and *base_port* from the config file
         nums_td_data = 1
         base_port = None
         self.td_mgr = TensorDockManager.remote(nums_td_data, base_port)
@@ -145,36 +144,35 @@ class RayGRPOTrainer(RayBaseTrainer):
             "grpo_metrics"
         ]
 
-        if self.dataset_additional_keys :
-            for column in self.dataset_additional_keys :
-                if column not in experience_columns :
+        if self.dataset_additional_keys:
+            for column in self.dataset_additional_keys:
+                if column not in experience_columns:
                     experience_columns.append(column)
 
-        self.td.add_topic(prompts_num = self.td_max_len,
-                          n_samples_per_prompt = self.n_samples_per_prompt,
-                          experience_columns = experience_columns,
-                          experience_consumers = experience_consumers,
-                          metrics = self.metrics,
+        self.td.add_topic(prompts_num=self.td_max_len,
+                          n_samples_per_prompt=self.n_samples_per_prompt,
+                          experience_columns=experience_columns,
+                          experience_consumers=experience_consumers,
+                          metrics=self.metrics,
                           max_age=self.partial_rollout_max_split,
                           GBS_train=self.global_batch_size,
-                          # topic = DEFAULT_TOPIC
                           )
         consumer_columns = {
-            "actor_rollout" : ['prompts', 'prompt_length'],
-            "actor_image_embeds" : ["input_ids"],
-            "actor_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
-            "ref_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
-            "actor_train" : ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length", "prompt_length"],  # ray_dapo
-            "rule_reward" : ["prompts", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
-            "reward_scores" : ["input_ids", "prompt_length", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
-            "grpo_metrics" : ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length"],
+            "actor_rollout": ['prompts', 'prompt_length'],
+            "actor_image_embeds": ["input_ids"],
+            "actor_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
+            "ref_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
+            "actor_train": ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length", "prompt_length"],  # ray_dapo
+            "rule_reward": ["prompts", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "reward_scores": ["input_ids", "prompt_length", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "grpo_metrics": ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length"],
         }
 
-        if self.adv_estimator == "gae" :
+        if self.adv_estimator == "gae":
             consumer_columns["compute_advantage"] = ["values", "responses", "token_level_rewards", "response_length"]
-            if not self.use_kl_in_reward :
+            if not self.use_kl_in_reward:
                 consumer_columns["compute_advantage"] = ["values", "responses", "rm_scores", "response_length"]
-        else :
+        else:
             consumer_columns["compute_advantage"] = ["responses", "rm_scores", "response_length"]
 
         if is_multimodal():
@@ -198,11 +196,11 @@ class RayGRPOTrainer(RayBaseTrainer):
             ]
             mm_experience_consumers = experience_consumers
 
-            self.td.add_topic(prompts_num = self.td_max_len,
-                    n_samples_per_prompt = self.n_samples_per_prompt,
-                    experience_columns = mm_experience_columns,
-                    experience_consumers = mm_experience_consumers,
-                    metrics = self.metrics,
+            self.td.add_topic(prompts_num=self.td_max_len,
+                    n_samples_per_prompt=self.n_samples_per_prompt,
+                    experience_columns=mm_experience_columns,
+                    experience_consumers=mm_experience_consumers,
+                    metrics=self.metrics,
                     topic="multimodal"
                     )    
             mm_consumer_columns = {
@@ -222,30 +220,9 @@ class RayGRPOTrainer(RayBaseTrainer):
             
             self.td.register_consumer_columns_mapping(mm_consumer_columns, "multimodal")
 
-        if self.enable_partial_rollout :
+        if self.enable_partial_rollout:
             consumer_columns["actor_rollout"].extend(["responses", "response_length"])
         self.td.register_consumer_columns_mapping(consumer_columns)
-
-        '''
-        self.td.add_topic(self.td_max_len, self.n_samples_per_prompt,
-                          max_age=self.partial_rollout_max_split,
-                          GBS_train=self.global_batch_size,
-                          metrics=self.metrics,
-                          addition_columns=self.addition_columns,
-                          addition_consumers=self.addition_consumers,
-                          )
-        
-        if is_multimodal():
-            # TODO:self.reuse_image_embeds,
-            # topic: multimodal
-            self.td.add_topic(self.td_max_len, self.n_samples_per_prompt,
-                              max_age=self.partial_rollout_max_split,
-                              GBS_train=self.global_batch_size,
-                              metrics=self.metrics,
-                              addition_columns=self.addition_columns,
-                              addition_consumers=self.addition_consumers,
-                              topic="multimodal")
-        '''
 
         self.actor_worker.sync_init_transfer_dock()
         self.ref_worker.sync_init_transfer_dock()
@@ -306,8 +283,10 @@ class RayGRPOTrainer(RayBaseTrainer):
                     self.td.put_experience(data_dict=batch, indexes=indexes)                                                
                 if is_multimodal():
                     self.td.clear_topic(topic="multimodal")
-                    self.td.put_experience(batch, indexes=[i for i in range(
-                        len(batch['prompts']) * self.n_samples_per_prompt)],topic="multimodal")
+                    num_prompts = len(batch['prompts'])
+                    num_samples = self.n_samples_per_prompt
+                    indexes_multimodal = [i for i in range(num_prompts * num_samples)]
+                    self.td.put_experience(batch, indexes=indexes_multimodal, topic="multimodal") 
 
                 if self.reuse_image_embeds:
                     if self.colocate_actor_and_vit:
@@ -352,7 +331,6 @@ class RayGRPOTrainer(RayBaseTrainer):
                                                               self.tokenizer,
                                                               self.global_batch_size * self.n_samples_per_prompt,
                                                               self.guarantee_order)
-                #breakpoint()
                 metrics_result = self.td.get_metrics()
 
             metrics_result = metrics_post_processing(metrics_result)

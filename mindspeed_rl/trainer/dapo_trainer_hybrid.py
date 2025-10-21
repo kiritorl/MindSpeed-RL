@@ -111,8 +111,6 @@ class RayDAPOTrainer(RayBaseTrainer):
         self.set_actor_log_prob_skip_flag()
 
     def transfer_dock_init(self):
-        
-        #TODO get *nums_td_data* and *base_port* from the config file
         nums_td_data = 1
         base_port = None
 
@@ -126,80 +124,78 @@ class RayDAPOTrainer(RayBaseTrainer):
         experience_consumers = ["trainer", "actor_rollout", "actor_image_embeds", "actor_log_prob", "ref_log_prob",
             "actor_train", "compute_advantage", "rule_reward", "reward_scores"]
 
-        if self.addition_columns :
-            for column in self.addition_columns :
-                if column not in experience_columns :
+        if self.addition_columns:
+            for column in self.addition_columns:
+                if column not in experience_columns:
                     experience_columns.append(column)
 
-        if self.addition_consumers :
-            for consumer in self.addition_consumers :
-                if consumer not in experience_consumers :
+        if self.addition_consumers:
+            for consumer in self.addition_consumers:
+                if consumer not in experience_consumers:
                     experience_consumers.append(consumer)
 
         consumer_columns = {
-            "actor_rollout" : ['prompts', 'prompt_length'],
-            "actor_image_embeds" : ["input_ids"],
-            "actor_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
-            "ref_log_prob" : ["input_ids", "responses", "response_length", "prompt_length"],
-            "actor_train" : ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length", "prompt_length"],
-            "rule_reward" : ["prompts", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
-            "reward_scores" : ["input_ids", "prompt_length", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
-            "dapo_metrics" : ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length"],
+            "actor_rollout": ['prompts', 'prompt_length'],
+            "actor_image_embeds": ["input_ids"],
+            "actor_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
+            "ref_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
+            "actor_train": ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length", "prompt_length"],
+            "rule_reward": ["prompts", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "reward_scores": ["input_ids", "prompt_length", "responses", "response_length", *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "dapo_metrics": ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length"],
         }
 
-        if self.enable_partial_rollout :
+        if self.enable_partial_rollout:
             consumer_columns["actor_rollout"].extend(["responses", "response_length", "age"])
 
         mm_experience_consumers = []
         if is_multimodal(): 
-                consumer_columns["actor_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
-                consumer_columns["ref_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
-                consumer_columns["actor_train"].extend(["attention_mask", "position_ids"])
-                mm_experience_columns = ['image', 'pixel_values',  # 'pixel_values_videos'
-                    'image_grid_thw',  # 'video_grid_thw
-                    'image_shape', 'labels', 'vit_embeds', 'position_ids', 'image_num', 'video', 'video_shape', 'video_fps',
-                    'video_num']
-                mm_experience_consumers = experience_consumers
+            consumer_columns["actor_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
+            consumer_columns["ref_log_prob"].extend(["attention_mask", "position_ids", "input_ids_length"])
+            consumer_columns["actor_train"].extend(["attention_mask", "position_ids"])
+            mm_experience_columns = ['image', 'pixel_values',  # 'pixel_values_videos'
+                'image_grid_thw',  # 'video_grid_thw
+                'image_shape', 'labels', 'vit_embeds', 'position_ids', 'image_num', 'video', 'video_shape', 'video_fps',
+                'video_num']
+            mm_experience_consumers = experience_consumers
 
-                mm_consumer_columns = {
-                    "actor_rollout" : ["image", "image_shape", "image_num", "video", "video_shape", "video_fps",
-                        "video_num"],
-                    "actor_log_prob" : ["pixel_values", "image_grid_thw", "image_num", "video_num"],
-                    "ref_log_prob" : ["pixel_values", "image_grid_thw", "image_num", "video_num"],
-                    "actor_train" : ["pixel_values", "image_grid_thw", "image_num", "video_num"],
-                    "rule_reward" : ["labels"],
-                }
+            mm_consumer_columns = {
+                "actor_rollout": ["image", "image_shape", "image_num", "video", "video_shape", "video_fps",
+                    "video_num"],
+                "actor_log_prob": ["pixel_values", "image_grid_thw", "image_num", "video_num"],
+                "ref_log_prob": ["pixel_values", "image_grid_thw", "image_num", "video_num"],
+                "actor_train": ["pixel_values", "image_grid_thw", "image_num", "video_num"],
+                "rule_reward": ["labels"],
+            }
 
-                if self.reuse_image_embeds :
-                    mm_consumer_columns["actor_image_embeds"] = ["pixel_values", "image_grid_thw", "image_num", "video_num"]
-                    mm_consumer_columns["actor_rollout"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
-                    mm_consumer_columns["actor_log_prob"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
-                    mm_consumer_columns["ref_log_prob"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
-                    mm_consumer_columns["actor_train"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
+            if self.reuse_image_embeds:
+                mm_consumer_columns["actor_image_embeds"] = ["pixel_values", "image_grid_thw", "image_num", "video_num"]
+                mm_consumer_columns["actor_rollout"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
+                mm_consumer_columns["actor_log_prob"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
+                mm_consumer_columns["ref_log_prob"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
+                mm_consumer_columns["actor_train"] = ["vit_embeds", "image_grid_thw", "image_num", "video_num"]
 
         if self.should_filter:
-            # TODO: max_age, GBS_train
-            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers)
-            # TODO: max_age, GBS_train
-            self.td.add_topic(self.td_max_len, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers, topic="sampling")
+            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, timeout=300.0, experience_consumers=experience_consumers)
+            self.td.add_topic(self.td_max_len, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, timeout=300.0, experience_consumers=experience_consumers, topic="sampling")
 
             if is_multimodal():
                 self.td.add_topic(
-                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns,timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal")
+                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal")
                 self.td.add_topic(
-                        prompts_num=self.global_batch_size, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns,timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal_sampling")
+                        prompts_num=self.global_batch_size, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal_sampling")
 
             for sampling in self.dynamic_sampling_list:
                 sampling.init_transfer_dock.remote()
         else:
-            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns,timeout=300.0, experience_consumers=experience_consumers)
+            self.td.add_topic(self.max_num_prompt_in_batch, self.n_samples_per_prompt, metrics=self.metrics, experience_columns=experience_columns, timeout=300.0, experience_consumers=experience_consumers)
             if is_multimodal():
                 self.td.add_topic(
-                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns,timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal") 
+                        prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=mm_experience_columns, timeout=300.0, experience_consumers=mm_experience_consumers, metrics=self.metrics, topic="multimodal") 
 
         self.td.register_consumer_columns_mapping(consumer_columns)
         if is_multimodal():
-                self.td.register_consumer_columns_mapping(mm_consumer_columns, "multimodal")
+            self.td.register_consumer_columns_mapping(mm_consumer_columns, "multimodal")
         self.actor_worker.sync_init_transfer_dock()
         if self.ref_worker:
             self.ref_worker.sync_init_transfer_dock()

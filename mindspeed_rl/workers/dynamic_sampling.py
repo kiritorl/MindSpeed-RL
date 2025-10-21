@@ -23,7 +23,6 @@ class DynamicSampling(object):
         self.td = get_tensordock_client()
 
     def dynamic_sampling(self):
-        logger = Loggers("~~~")
         experience_consumer_stage = 'dynamic_sampling'
         experience_columns = ['prompts', 'prompt_length', 'responses', 'response_length', 'input_ids', 'rm_scores',
                               'metric_for_dapo', *self.megatron_config.dataset_additional_keys]
@@ -60,9 +59,9 @@ class DynamicSampling(object):
                     experience_data = padding_dict_to_tensor_dict(experience_data)
                     # 采样后的数据放到default_topic 不是sampling
                     self.td.put_experience(experience_data, index_list)
-                    # if is_multimodal():
-                    #     mm_columns = ray.get(self.mm_sampling_transfer_dock.get_columns.remote(experience_consumer_stage))
-                    #     batch_mm_data = ray.get(self.mm_sampling_transfer_dock.get_experience_dict.remote(mm_columns, kept_idx_list, False))
-                    #     mm_index_list = [i // self.n_samples_per_prompt for i in index_list]
-                    #     ray.get(self.mm_td.put_experience.remote(batch_mm_data, mm_index_list))
+                    if is_multimodal():
+                        mm_columns = ray.get(self.mm_sampling_transfer_dock.get_columns.remote(experience_consumer_stage))
+                        batch_mm_data = ray.get(self.mm_sampling_transfer_dock.get_experience_dict.remote(mm_columns, kept_idx_list, False))
+                        mm_index_list = [i // self.n_samples_per_prompt for i in index_list]
+                        ray.get(self.mm_td.put_experience.remote(batch_mm_data, mm_index_list))
 
