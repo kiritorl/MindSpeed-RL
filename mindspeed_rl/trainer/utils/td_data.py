@@ -1,15 +1,16 @@
 # td_data.py
-import ray
-import zmq
 import pickle
+import zmq
 import threading
 from dataclasses import dataclass, field
+import ray
 from typing import List, Dict, Any, Optional, Tuple
 from torch import Tensor
 from ray.util import get_node_ip_address
 
 from mindspeed_rl.utils.loggers import Loggers
 from mindspeed_rl.trainer.utils.td_utils import deserialize_tensor_lists, serialize_tensor_lists
+
 
 @dataclass()
 class ExperienceTable:
@@ -78,7 +79,6 @@ class TensorDockShard:
         """
         if topic in self.tables:
             del self.tables[topic]
-        #    self.logger.info(f"TD_DATA[{self.shard_id}]: Removed table for topic '{topic}'")
 
     def clear_experience_table(self, topic: str, indexes: List[int] = None):
         """Clear stored experiences for a single topic in this shard."""
@@ -129,7 +129,7 @@ class TensorDockShard:
                             payload["indexes"],
                         )
 
-                        experience_bytes=serialize_tensor_lists(experience)
+                        experience_bytes = serialize_tensor_lists(experience)
                         res_payload = {"experience_bytes": experience_bytes, "indexes": returned_indexes}
                         resp_pickled = pickle.dumps(res_payload)
 
@@ -216,7 +216,6 @@ class TensorDockShard:
         2. For each column, wait for and collect each tensor.
         3. Return (experience_columns, experience, indexes) where experience is a list of per‐column lists of Tensors.
         """
-        # TODO 1c和2b的开销很高，debug才用到
         if topic not in self.tables:
             raise ValueError(f"Unknown topic '{topic}'")
         tbl = self.tables[topic]
@@ -264,8 +263,8 @@ class TensorDockShard:
         self._running = False
         try:
             self.router.close()
-        except Exception:
-            pass
+        except Exception as e:
+            self.logger.error(f"TD_DATA[{self.shard_id}]: Error closing router: {e}")
         # Wait briefly for the server thread to exit
         if self._server_thread.is_alive():
             self._server_thread.join(timeout=1)

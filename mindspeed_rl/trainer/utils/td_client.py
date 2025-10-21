@@ -1,11 +1,11 @@
 # td_client.py
 import logging
-import zmq
 import pickle
-import ray
 import time
 import threading
 from typing import Dict, List, Union, Optional, Tuple
+import zmq
+import ray
 
 import torch
 from torch import Tensor
@@ -18,6 +18,7 @@ from mindspeed_rl.utils.pad_process import padding_dict_to_tensor_dict, remove_p
 
 
 DEFAULT_TOPIC = "default_topic"
+
 
 class TensorDockClient:
     def __init__(self, manager_handle):
@@ -47,6 +48,23 @@ class TensorDockClient:
         sock.connect(endpoint)
         tl_sockets[endpoint] = sock
         return sock
+    
+    def close_socket(self, endpoint: str) -> None:
+        """Close the socket for the given endpoint."""
+        if hasattr(self._local, "sockets"):
+            tl_sockets: Dict[str, zmq.Socket] = self._local.sockets
+            if endpoint in tl_sockets:
+                sock = tl_sockets.pop(endpoint)
+                sock.close()
+    
+    def close_all_sockets(self) -> None:
+        """Close all thread-local sockets."""
+        if hasattr(self._local, "sockets"):
+            tl_sockets: Dict[str, zmq.Socket] = self._local.sockets
+            for sock in tl_sockets.values():
+                sock.close()
+            self._local.sockets.clear()
+    
 
     def is_running_dapo(self) -> bool:
         if self._dapo_running is not None:
@@ -122,7 +140,7 @@ class TensorDockClient:
             f"n_samples_per_prompt={n_samples_per_prompt}"
         )
 
-    def register_consumer_columns_mapping(self, columns_dict:Dict[str, List[str]], topic=DEFAULT_TOPIC)-> None:
+    def register_consumer_columns_mapping(self, columns_dict: Dict[str, List[str]], topic=DEFAULT_TOPIC) -> None:
         ray.get(self.manager.register_consumer_columns_mapping.remote(columns_dict, topic))
 
     def put_experience(
@@ -173,7 +191,7 @@ class TensorDockClient:
             ]
 
             # pre-serialize tensors to bytes to avoid pickle's high overhead on raw tensors
-            sub_experience_bytes=serialize_tensor_lists(sub_experience)
+            sub_experience_bytes = serialize_tensor_lists(sub_experience)
 
             payload = {
                 "topic": topic,
@@ -189,13 +207,7 @@ class TensorDockClient:
             if not (reply and reply[0] == b"ACK"):
                 err = reply[0].decode() if reply else "No reply"
                 raise RuntimeError(f"Failed to put experience to shard {endpoint}: {err}")
-            # self.logger.info(f"TD_Client: put_experience succeeded for indexes {idx_subset} to endpoint {endpoint}")
-            # end_time = time.perf_counter()
-            # elapsed = end_time - start_time
-            # print(
-            #     f"[TDP] put_experience finished, {endpoint}, time: {elapsed:.3f}s, "
-            #     f"Cols: {list(data_dict.keys())}, "
-            # )
+
         total_elapsed = time.perf_counter() - start_time
         ray.get(self.manager.accumulate_timing.remote("put", float(total_elapsed)))
 
@@ -242,9 +254,9 @@ class TensorDockClient:
             raise ValueError("Either experience_count or indexes must be provided for get_experience")
 
         # 2. Allocate shards and indexes
-        shard_map: Dict[str, List[int]] = []
+        shard_map: Dict[str, List[int]] = {}
         if indexes is not None:
-            shard_map =  ray.get(
+            shard_map = ray.get(
                 self.manager.allocate_shard_for_indexes.remote(
                     topic,
                     consumer,
@@ -304,7 +316,6 @@ class TensorDockClient:
             data_batch = padding_dict_to_tensor_dict(data_batch)
         end_time = time.perf_counter()
         elapsed = end_time - start_time
-        # print(f"[TDP] get_experience finished, time taken: {elapsed:.3f} seconds, Columns: {experience_columns}")
         ray.get(self.manager.accumulate_timing.remote("get", float(elapsed)))
         return data_batch, all_indexes
 
@@ -349,13 +360,13 @@ class TensorDockClient:
             topic = DEFAULT_TOPIC
         return ray.get(self.manager.get_metrics.remote(topic))
 
-    def get_incomplete_response_num(self, topic:str = DEFAULT_TOPIC ):
+    def get_incomplete_response_num(self, topic: str = DEFAULT_TOPIC):
         return ray.get(self.manager.get_incomplete_response_num(topic))
 
-    def prefetch_request_index(self, experience_num, topic= DEFAULT_TOPIC):
+    def prefetch_request_index(self, experience_num, topic=DEFAULT_TOPIC):
         return ray.get(self.manager.prefetch_request_index.remote(experience_num, topic))
 
-    def get_cur_index(self, topic:str = DEFAULT_TOPIC):
+    def get_cur_index(self, topic: str = DEFAULT_TOPIC):
         return ray.get(self.manager.get_cur_index.remote(topic))
 
     def update_metrics(self, key: str = "", value=None, cumulate: bool = False, topic: str = DEFAULT_TOPIC):
@@ -405,6 +416,7 @@ class TensorDockClient:
         if topic is None:
             topic = DEFAULT_TOPIC
         return ray.get(self.manager.get_incomplete_response_num.remote(topic))
+
 
 def get_tensordock_client(name: str = "TensorDockManager") -> TensorDockClient:
     """

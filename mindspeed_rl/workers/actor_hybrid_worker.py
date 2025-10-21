@@ -10,10 +10,10 @@ import logging as logger
 
 import numpy as np
 import ray
-from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 import torch
 from transformers import AutoConfig
 
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.config_cls.megatron_config import MegatronConfig
 from mindspeed_rl.config_cls.rl_config import RLConfig
 from mindspeed_rl.config_cls.generate_config import GenerateConfig
@@ -210,7 +210,7 @@ class ActorHybridWorkerBase(BaseWorker):
             )
 
         experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
-        if self.megatron_config.stage == "ray_dapo" :
+        if self.megatron_config.stage == "ray_dapo":
             experience_columns.remove('ref_log_prob')
 
         if skip_actor_log_prob:
@@ -331,7 +331,7 @@ class ActorHybridWorkerBase(BaseWorker):
                 get_n_samples=not self.enable_partial_rollout,
                 enable_partial_rollout=self.enable_partial_rollout,
                 is_generate=True,
-                allow_partial_ready_data = self.enable_partial_rollout,
+                allow_partial_ready_data=self.enable_partial_rollout,
             )
 
             if batch_data and index:

@@ -4,10 +4,10 @@ import heapq
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
-from mindspeed_rl.utils.pad_process import padding_dict_to_tensor_dict
 import torch
 from torch.nn.utils.rnn import pad_sequence
 import torch.nn.functional as F
+from mindspeed_rl.utils.pad_process import padding_dict_to_tensor_dict
 
 
 def trans_data_dict_to_experience(
@@ -49,7 +49,6 @@ def trans_data_dict_to_experience(
         ]
 
     """
-    # TODO check原TD的这个函数为什么强行int64转32？
     experience_columns = []
     experience_list = []
     for key, value in experience_dict.items():
@@ -93,7 +92,6 @@ def serialize_tensor_lists(data: List[List[torch.Tensor]]) -> bytes:
     Format: [Header Length (8B)] [Binary Metadata] [Raw Data Payload]
     注: 相比纯C的单拷贝实现会多一次拷贝, 两次拷贝分别发生在.tobyte()和b''.join(). 出于第一性原则, 在此处成为性能瓶颈后再考虑换为纯C实现。
     """
-    # _t_start = time.time()
     header_chunks = []
     data_chunks = []  # Temporarily stores the bytes of each tensor
 
@@ -136,7 +134,6 @@ def serialize_tensor_lists(data: List[List[torch.Tensor]]) -> bytes:
     header_len_bytes = struct.pack('>Q', len(header_bytes))
 
     _result = header_len_bytes + header_bytes + payload_bytes
-    # print(f"[serialize_tensor_lists] Elapsed: {time.time() - _t_start:.6f} s")
     return _result
 
 
@@ -144,7 +141,6 @@ def deserialize_tensor_lists(serialized_data: bytes) -> List[List[torch.Tensor]]
     """
     The corresponding pure Python deserialization function.
     """
-    # _t_start = time.time()
     # 1. Unpack the metadata header
     header_len = struct.unpack('>Q', serialized_data[:8])[0]
     header_end = 8 + header_len
@@ -184,7 +180,6 @@ def deserialize_tensor_lists(serialized_data: bytes) -> List[List[torch.Tensor]]
 
         result_list.append(new_sub_list)
 
-    # print(f"[deserialize_tensor_lists] Elapsed: {time.time() - _t_start:.6f} s")
     return result_list
 
 
@@ -236,6 +231,7 @@ def get_seqlen_balanced_partitions(seqlen_list: List[int], k_partitions: int, eq
     partitions = heapq_partition(seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size)
     return _check_and_sort_partitions(partitions)
 
+
 def heapq_partition(seqlen_list: List[int], k_partitions: int, equal_size: bool):
     equal_part_num = len(seqlen_list) // k_partitions
 
@@ -266,6 +262,7 @@ def heapq_partition(seqlen_list: List[int], k_partitions: int, equal_size: bool)
             if len(partition) * k_partitions != len(seqlen_list):
                 raise ValueError(f"Partition {i} has {len(partition)} items, expected {len(seqlen_list) // k_partitions}")
     return partitions
+
 
 def prepare_prompts_experience(
         batch: Dict[str, torch.Tensor], n_samples_per_prompt, dataset_additional_keys: List[str] = None, indexes=None, add_another_batch=False,
@@ -312,6 +309,7 @@ def prepare_prompts_experience(
     )
     return padding_dict_to_tensor_dict(data_dict), indexes
 
+
 def prepare_dummy_response(indexes: List[int] = None):
     if not indexes:
         raise ValueError("No indexes provided for put_dummy_response.")
@@ -323,6 +321,7 @@ def prepare_dummy_response(indexes: List[int] = None):
     )
 
     return padding_dict_to_tensor_dict(dummy_dict)
+
 
 def padding_experience_for_dp(experience_batch, indexes, experience_columns, experience_count, dp_size):
     sample_num = len(indexes)
