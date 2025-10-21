@@ -7,6 +7,7 @@ import logging as logger
 import ray
 import torch
 
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.config_cls.megatron_config import MegatronConfig
 from mindspeed_rl.config_cls.rl_config import RLConfig
 from mindspeed_rl.config_cls.generate_config import GenerateConfig
@@ -94,22 +95,17 @@ class ReferenceWorkerBase(BaseWorker):
             context_parallel_size=self.megatron_config.context_parallel_size
         )
 
-    def init_transfer_dock(self, td, mm_td=None, sampling_transfer_dock=None, mm_sampling_transfer_dock=None):
-        self.td = td
-        self.mm_td = mm_td
-        self.sampling_transfer_dock = sampling_transfer_dock
-        self.mm_sampling_transfer_dock = mm_sampling_transfer_dock
+    def init_transfer_dock(self):
+        self.td = get_tensordock_client()
 
     @mstx_timer_decorator
     def compute_ref_log_prob(self):
         experience_consumer_stage = 'ref_log_prob'
-        experience_columns = ['input_ids', 'responses', 'response_length', 'prompt_length']
-        if is_multimodal():
-            experience_columns.extend(['attention_mask', 'position_ids', 'input_ids_length'])
         experience_count = self.rl_config.ref_dispatch_size
         sorted_indexes = self.get_dp_range_indexes(experience_count,
                                                    use_vllm=False) if self.rl_config.guarantee_order else None
 
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
         start_time_defined = False
         while self.all_consumed(experience_consumer_stage, sorted_indexes) > 0:
             batch_data, index = self.dispatch_transfer_dock_data(experience_consumer_stage,
@@ -125,12 +121,10 @@ class ReferenceWorkerBase(BaseWorker):
             if not start_time_defined:
                 start_time = time.time()
                 start_time_defined = True
-                ray.get(
-                    self.td.update_metrics.remote(
-                        "start_time/reference_model",
-                        value=[round(start_time, 4)],
-                        cumulate=True
-                    )
+                self.td.update_metrics(
+                    "start_time/reference_model",
+                    value=[round(start_time, 4)],
+                    cumulate=True
                 )
             if batch_data and index:
                 output, batch = self.reference.compute_log_prob(batch_data)
@@ -143,23 +137,19 @@ class ReferenceWorkerBase(BaseWorker):
                     output = {'ref_log_prob': log_probs}
                     self.collect_transfer_dock_data(output, index)
                     end_time = time.time()
-                    ray.get(
-                        self.td.update_metrics.remote(
-                            "timing/reference_model",
-                            value=[round(end_time, 4), round(start_time, 4)],
-                            cumulate=True
-                        )
+                    self.td.update_metrics(
+                        "timing/reference_model",
+                        value=[round(end_time, 4), round(start_time, 4)],
+                        cumulate=True
                     )
 
         parallel_state = get_parallel_state()
         use_vllm = False
         if is_pipeline_last_stage(parallel_state, use_vllm) and get_tensor_model_parallel_rank(parallel_state, use_vllm) == 0 and self.parallel_state.get_context_parallel_rank() == 0:
             ref_end_time = time.time()
-            ray.get(
-                    self.td.update_metrics.remote(
-                        "end_time/reference",
-                        value=[round(ref_end_time, 4)]
-                    )
+            self.td.update_metrics(
+                "end_time/reference",
+                value=[round(ref_end_time, 4)]
             )
         logger.info("finish compute ref log prob")
 

@@ -122,12 +122,10 @@ class IntegratedWorker(ActorHybridWorkerBase, ReferenceWorkerBase, RewardWorkerB
         start_onload_time = time.time()
         self.ref_manager.onload_param()
         end_onload_time = time.time()
-        ray.get(
-            self.td.update_metrics.remote(
-                "timing/ref_onload",
-                value=[round(end_onload_time, 4), round(start_onload_time, 4)],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "timing/ref_onload",
+            value=[round(end_onload_time, 4), round(start_onload_time, 4)],
+            cumulate=True
         )
         compute_log_prob_profiler = profiler_start(self.profiler_config, role="reference_compute_log_prob",
                                             profiler_iteration=self.prof_iteration)
@@ -147,12 +145,10 @@ class IntegratedWorker(ActorHybridWorkerBase, ReferenceWorkerBase, RewardWorkerB
         self.ref_manager.offload_param()
         torch.cuda.empty_cache()
         end_offload_time = time.time()
-        ray.get(
-            self.td.update_metrics.remote(
-                "timing/ref_offload",
-                value=[round(end_offload_time, 4), round(start_offload_time, 4)],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "timing/ref_offload",
+            value=[round(end_offload_time, 4), round(start_offload_time, 4)],
+            cumulate=True
         )
 
     def compute_log_prob(self):

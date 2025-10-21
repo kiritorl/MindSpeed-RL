@@ -13,6 +13,7 @@ import ray
 import torch
 from transformers import AutoConfig
 
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.config_cls.megatron_config import MegatronConfig
 from mindspeed_rl.config_cls.rl_config import RLConfig
 from mindspeed_rl.config_cls.generate_config import GenerateConfig
@@ -154,11 +155,8 @@ class ActorHybridWorkerBase(BaseWorker):
         self.actor_profiler = profiler_start(self.profiler_config, self.profiler_config.role)
         MsProbe.config_init(self.msprobe_config)
 
-    def init_transfer_dock(self, td, mm_td=None, sampling_transfer_dock=None, mm_sampling_transfer_dock=None):
-        self.td = td
-        self.mm_td = mm_td
-        self.sampling_transfer_dock = sampling_transfer_dock
-        self.mm_sampling_transfer_dock = mm_sampling_transfer_dock
+    def init_transfer_dock(self):
+        self.td = get_tensordock_client()
         self.empty_cache()
 
     def get_iteration(self):
@@ -175,12 +173,10 @@ class ActorHybridWorkerBase(BaseWorker):
         self.sharding_manager.enter_infer_mode()
         self.state = ActorState.INFER
         end_time = time.time()
-        ray.get(
-            self.td.update_metrics.remote(
-                "timing/resharding_enter_infer",
-                value=[end_time - start_time],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "timing/resharding_enter_infer",
+            value=[end_time - start_time],
+            cumulate=True
         )
 
     def exit_infer_mode(self):
@@ -190,12 +186,10 @@ class ActorHybridWorkerBase(BaseWorker):
         self.sharding_manager.exit_infer_mode()
         self.state = ActorState.NONE
         end_time = time.time()
-        ray.get(
-            self.td.update_metrics.remote(
-                "timing/resharding_exit_infer",
-                value=[end_time - start_time],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "timing/resharding_exit_infer",
+            value=[end_time - start_time],
+            cumulate=True
         )
 
     @mstx_timer_decorator
@@ -203,20 +197,22 @@ class ActorHybridWorkerBase(BaseWorker):
         start_sharding_enter_train = time.time()
         self.sharding_manager.enter_train_mode()
         sharding_train_interval = time.time() - start_sharding_enter_train
-
         self.args.curr_iteration = self.iteration
-
         experience_consumer_stage = 'actor_train'
-
-        if self.megatron_config.stage == "ray_dapo":
-            experience_columns = ['responses', 'advantages', 'old_log_prob', 'input_ids', 'response_length', 'prompt_length']
-        else:
-            experience_columns = ['responses', 'advantages', 'old_log_prob', 'ref_log_prob', 'input_ids', 'response_length', 'prompt_length']
-        if is_multimodal():
-            experience_columns.extend(['attention_mask', 'position_ids'])
-
-        experience_count = self.rl_config.actor_update_dispatch_size
+        experience_count = (
+            self.megatron_config.global_batch_size // self.parallel_state.get_data_parallel_world_size()
+        )
         
+        if self.rl_config.filter_groups_enable:
+            experience_count = (
+                    self.rl_config.filter_groups_train_batch_size * self.rl_config.n_samples_per_prompt //
+                    self.parallel_state.get_data_parallel_world_size()
+            )
+
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
+        if self.megatron_config.stage == "ray_dapo":
+            experience_columns.remove('ref_log_prob')
+
         if skip_actor_log_prob:
             experience_columns.remove('old_log_prob')
 
@@ -224,7 +220,7 @@ class ActorHybridWorkerBase(BaseWorker):
         learning_rate = None
         for param_group in self.optimizer.param_groups:
             learning_rate = param_group['lr']
-        ray.get(self.td.update_metrics.remote(key='actor/lr', value=learning_rate))
+        self.td.update_metrics(key='actor/lr', value=learning_rate)
         sorted_indexes = self.get_dp_range_indexes(
             experience_count,
             use_vllm=False,
@@ -260,13 +256,11 @@ class ActorHybridWorkerBase(BaseWorker):
                 self.num_floating_point_operations_so_far += num_floating_point_operations(self.args,
                                                                                            self.megatron_config.global_batch_size)
                 if self.parallel_state.is_pipeline_last_stage(ignore_virtual=True) and self.parallel_state.get_tensor_model_parallel_rank() == 0 and self.parallel_state.get_context_parallel_rank() == 0:
-                    ray.get(self.td.update_metrics.remote(value=metrics, cumulate=True))
-                    ray.get(
-                        self.td.update_metrics.remote(
-                            "timing/update",
-                            value=[round(time.time(), 4), round(start_time, 4)],
-                            cumulate=True
-                        )
+                    self.td.update_metrics(value=metrics, cumulate=True)
+                    self.td.update_metrics(
+                        "timing/update",
+                        value=[round(time.time(), 4), round(start_time, 4)],
+                        cumulate=True
                     )
 
         self.iteration += 1
@@ -277,12 +271,10 @@ class ActorHybridWorkerBase(BaseWorker):
         start_sharding_exit_train = time.time()
         self.sharding_manager.exit_train_mode()
         sharding_train_interval += (time.time() - start_sharding_exit_train)
-        ray.get(
-            self.td.update_metrics.remote(
-                "timing/resharding_to_train",
-                value=[sharding_train_interval],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "timing/resharding_to_train",
+            value=[sharding_train_interval],
+            cumulate=True
         )
         profiler_step(self.actor_profiler)
         logger.info("finish actor update")
@@ -297,9 +289,8 @@ class ActorHybridWorkerBase(BaseWorker):
     def get_partial_rollout_stop_signal(self):
         if not self.enable_partial_rollout:
             return False
-        td = self.sampling_transfer_dock if self.sampling_transfer_dock else self.td
-        return ray.get(
-            td.get_update_ready.remote(require_max_age_all_finished=self.rl_config.require_max_age_all_finished))
+        topic = "sampling" if self.td.is_running_dapo() else None
+        return self.td.get_partial_rollout_stop_signal(require_max_age_all_finished=self.rl_config.require_max_age_all_finished, topic=topic)
 
     @mstx_timer_decorator
     def generate_sequences(self):
@@ -310,15 +301,10 @@ class ActorHybridWorkerBase(BaseWorker):
             sharding_infer_interval = time.time() - start_sharding_enter_infer
 
         experience_consumer_stage = 'actor_rollout'
-        experience_columns = ['prompts', 'prompt_length']
-        if is_multimodal():
-            experience_columns.extend(['input_ids', 'input_ids_length'])
-        if self.enable_partial_rollout:
-            experience_columns.extend(['responses', 'response_length', 'age'])
 
         if self.enable_partial_rollout and (self.rl_config.async_engine or self.iteration == self.megatron_config.train_iters - 1):
-            td = self.sampling_transfer_dock if self.sampling_transfer_dock else self.td
-            incomplete_resp_num = ray.get(td.get_incomplete_response_num.remote())
+            topic = "sampling" if self.td.is_running_dapo() else None
+            incomplete_resp_num = self.td.get_incomplete_response_num(topic=topic)
             experience_count = int(np.ceil(incomplete_resp_num / self.generate_config.data_parallel_size))
         else:
             experience_count = self.rl_config.actor_rollout_dispatch_size
@@ -331,9 +317,9 @@ class ActorHybridWorkerBase(BaseWorker):
                                                  profiler_iteration=self.prof_iteration)
         MsProbe.debugger_start(self.inference_model.model, tag='actor_generate_sequences')
 
-
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
         start_time = time.time()
-        while self.all_consumed(experience_consumer_stage, sorted_indexes, use_vllm=True, is_generate=True) > 0:
+        while self.all_consumed(experience_consumer_stage, sorted_indexes, use_vllm=True, is_generate=True, get_n_samples=not self.enable_partial_rollout) > 0:
             batch_data, index = self.dispatch_transfer_dock_data(
                 experience_consumer_stage,
                 experience_columns,
@@ -341,11 +327,12 @@ class ActorHybridWorkerBase(BaseWorker):
                 tp_size=self.megatron_config.tensor_model_parallel_size,
                 cp_size=self.megatron_config.context_parallel_size,
                 cp_algo=self.megatron_config.context_parallel_algo,
-                indexes=sorted_indexes.pop(0) if self.rl_config.guarantee_order else None,
                 use_vllm=True,
+                indexes=sorted_indexes.pop(0) if self.rl_config.guarantee_order else None,
                 get_n_samples=not self.enable_partial_rollout,
                 enable_partial_rollout=self.enable_partial_rollout,
-                is_generate=True
+                is_generate=True,
+                allow_partial_ready_data=self.enable_partial_rollout,
             )
 
             if batch_data and index:
@@ -353,17 +340,18 @@ class ActorHybridWorkerBase(BaseWorker):
                     logger.info(f"do async generate process.")
                     self.async_generate_process(batch_data, index, pad_token_id)
                 else:
+                    logger.info(f"do sync generate process.")
                     self.sync_generate_process(batch_data, experience_count, index, pad_token_id)
             if self.enable_partial_rollout:
                 torch.distributed.barrier()
         end_time = time.time()
-        ray.get(
-                self.td.update_metrics.remote(
-                    "timing/rollout",
-                    value=[round(end_time, 4), round(start_time, 4)],
-                    cumulate=True
-                )
+
+        self.td.update_metrics(
+            "timing/rollout",
+            value=[round(end_time, 4), round(start_time, 4)],
+            cumulate=True
         )
+
 
         profiler_step(actor_generate_profiler)
         MsProbe.debugger_stop('actor_generate_sequences')
@@ -374,13 +362,10 @@ class ActorHybridWorkerBase(BaseWorker):
             self.sharding_manager.exit_infer_mode()
             torch.cuda.empty_cache()
             sharding_infer_interval += (time.time() - start_sharding_exit_infer)
-
-            ray.get(
-                self.td.update_metrics.remote(
-                    "timing/resharding_to_infer",
-                    value=[sharding_infer_interval],
-                    cumulate=True
-                )
+            self.td.update_metrics(
+                "timing/resharding_to_infer",
+                value=[sharding_infer_interval],
+                cumulate=True
             )
         logger.info("finish generate_sequences")
 
@@ -454,16 +439,34 @@ class ActorHybridWorkerBase(BaseWorker):
             outputs['prompt_length'] = batch_data['input_ids_length']
 
         if self.enable_partial_rollout:
-            finish_status = [torch.tensor([0])] * len(responses_length)
+            finish_status = [0] * len(responses_length)
             for idx, _ in enumerate(responses):
-                if responses[idx][-1] == self.tokenizer.eod or \
-                        (prompt_length_data[idx][0] + responses_length[
-                            idx][0] >= self.generate_config.max_model_len) or responses_length[
-                    idx][0] >= self.generate_config.sampling_config["max_tokens"]:
-                    finish_status[idx] = torch.tensor([1])
-            outputs["rollout_completed"] = finish_status
-
-        self.collect_transfer_dock_data(outputs, index, use_vllm=True, is_generate=True, sync=is_multimodal())
+                if (responses[idx][-1] == self.tokenizer.eod 
+                    or (prompt_length_data[idx][0] + responses_length[idx][0]) >= self.generate_config.max_model_len
+                    or responses_length[idx][0] >= self.generate_config.sampling_config["max_tokens"]):
+                    finish_status[idx] = 1
+            finished_idx = [idx for idx, status in enumerate(finish_status) if status == 1]
+            unfinished_idx = [idx for idx, status in enumerate(finish_status) if status == 0]
+            finished_index = [index[idx] for idx in finished_idx]
+            unfinished_index = [index[idx] for idx in unfinished_idx]
+            finished_outputs = {
+                'responses': [responses[idx] for idx in finished_idx],
+                'input_ids': [input_ids_list[idx] for idx in finished_idx],
+                'response_length': [responses_length[idx] for idx in finished_idx]
+            }                
+            unfinished_outputs = {
+                'responses': [responses[idx] for idx in unfinished_idx],
+                'input_ids': [input_ids_list[idx] for idx in unfinished_idx],
+                'response_length': [responses_length[idx] for idx in unfinished_idx]
+            }
+            if finished_index:
+                self.collect_transfer_dock_data(finished_outputs, finished_index, use_vllm=True, is_generate=True, sync=is_multimodal())
+            if unfinished_index:
+                self.collect_transfer_dock_data(unfinished_outputs, unfinished_index, use_vllm=True, is_generate=True, sync=is_multimodal(), data_status="partial_ready")
+                topic = "sampling" if self.td.is_running_dapo() else None
+                self.td.reset_consumer_status(consumer="actor_rollout", topic=topic, indexes=unfinished_index)
+        else:
+            self.collect_transfer_dock_data(outputs, index, use_vllm=True, is_generate=True, sync=is_multimodal())
         MsProbe.save_data({"responses": responses, "prompts": prompts})
 
 
@@ -535,15 +538,34 @@ class ActorHybridWorkerBase(BaseWorker):
                 outputs.pop("input_ids")
 
             if self.enable_partial_rollout:
-                finish_status = [torch.tensor([0])] * len(responses_length)
-                for idx, _ in enumerate(responses):
-                    if responses[idx][-1] == self.tokenizer.eod or \
-                            prompt_length_new[idx][0].to('cpu') + responses_length[
-                        idx][0] >= self.generate_config.max_model_len or responses_length[
-                        idx][0] >= self.generate_config.sampling_config["max_tokens"]:
-                        finish_status[idx] = torch.tensor([1])
-                outputs["rollout_completed"] = finish_status
-            self.collect_transfer_dock_data(outputs, idx_output, use_vllm=True, is_generate=True, sync=is_multimodal())
+                finish_status = [0] * len(responses)
+                for idx, _ in enumerate(responses):                    
+                    if (responses[idx][-1] == self.tokenizer.eod
+                        or (prompt_length_new[idx][0].to('cpu') + responses_length[idx][0]) >= self.generate_config.max_model_len
+                        or responses_length[idx][0] >= self.generate_config.sampling_config["max_tokens"]):
+                        finish_status[idx] = 1
+                finished_idx = [idx for idx, status in enumerate(finish_status) if status == 1]
+                unfinished_idx = [idx for idx, status in enumerate(finish_status) if status == 0]
+                finished_idx_output = [idx_output[idx] for idx in finished_idx]
+                unfinished_idx_output = [idx_output[idx] for idx in unfinished_idx]                
+                finished_outputs = {
+                    'responses': [responses[idx] for idx in finished_idx],
+                    'input_ids': [input_ids_list[idx] for idx in finished_idx],
+                    'response_length': [responses_length[idx] for idx in finished_idx]
+                }                
+                unfinished_outputs = {
+                    'responses': [responses[idx] for idx in unfinished_idx],
+                    'input_ids': [input_ids_list[idx] for idx in unfinished_idx],
+                    'response_length': [responses_length[idx] for idx in unfinished_idx]
+                }
+                if finished_idx_output:
+                    self.collect_transfer_dock_data(finished_outputs, finished_idx_output, use_vllm=True, is_generate=True, sync=is_multimodal())
+                if unfinished_idx_output:
+                    self.collect_transfer_dock_data(unfinished_outputs, unfinished_idx_output, use_vllm=True, is_generate=True, sync=is_multimodal(), data_status="partial_ready")
+                    topic = "sampling" if self.td.is_running_dapo() else None
+                    self.td.reset_consumer_status(consumer="actor_rollout", topic=topic, indexes=unfinished_idx_output)
+            else:
+                self.collect_transfer_dock_data(outputs, idx_output, use_vllm=True, is_generate=True, sync=is_multimodal())
             MsProbe.save_data({"responses": responses, "prompts": prompts})
         self.actor_hybrid.inference_actor.free_cache_engine()
 
@@ -552,9 +574,6 @@ class ActorHybridWorkerBase(BaseWorker):
         self.sharding_manager.enter_forward_mode()
 
         experience_consumer_stage = 'actor_log_prob'
-        experience_columns = ['input_ids', 'responses', 'response_length', 'prompt_length']
-        if is_multimodal():
-            experience_columns.extend(['attention_mask', 'position_ids', 'input_ids_length'])
         experience_count = self.rl_config.actor_logprob_dispatch_size
 
         sorted_indexes = self.get_dp_range_indexes(
@@ -571,6 +590,7 @@ class ActorHybridWorkerBase(BaseWorker):
 
         MsProbe.debugger_start(self.model[0], tag='actor_compute_log_prob')
 
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
         start_time_defined = False
         while self.all_consumed(experience_consumer_stage, sorted_indexes) > 0:
             batch_data, index = self.dispatch_transfer_dock_data(experience_consumer_stage,
@@ -594,19 +614,15 @@ class ActorHybridWorkerBase(BaseWorker):
                     output = {'old_log_prob': log_probs}
                     self.collect_transfer_dock_data(output, index)
                 end_time = time.time()
-                ray.get(
-                        self.td.update_metrics.remote(
-                            "timing/old_log_p",
-                            value=[round(end_time, 4), round(start_time, 4)],
-                            cumulate=True
-                        )
+                self.td.update_metrics(
+                    "timing/old_log_p",
+                    value=[round(end_time, 4), round(start_time, 4)],
+                    cumulate=True
                 )
-                ray.get(
-                        self.td.update_metrics.remote(
-                            "end_time/old_log_p",
-                            value=[round(end_time, 4)],
-                            cumulate=True
-                        )
+                self.td.update_metrics(
+                    "end_time/old_log_p",
+                    value=[round(end_time, 4)],
+                    cumulate=True
                 )
         self.sharding_manager.exit_forward_mode()
         torch.cuda.empty_cache()
@@ -618,7 +634,7 @@ class ActorHybridWorkerBase(BaseWorker):
     @mstx_timer_decorator
     def compute_image_embeds(self):
         experience_consumer_stage = 'actor_image_embeds'
-        experience_columns = ['input_ids']
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
         experience_count = self.rl_config.actor_image_embeds_dispatch_size
         sorted_indexes = self.get_dp_range_indexes(experience_count,
                                                    use_vllm=False) if self.rl_config.guarantee_order else None
@@ -660,19 +676,15 @@ class ActorHybridWorkerBase(BaseWorker):
                     index = [i // self.rl_config.n_samples_per_prompt for i in index[::self.rl_config.n_samples_per_prompt]]
                     self.collect_transfer_dock_mm_data(output, index)
                 end_time = time.time()
-                ray.get(
-                        self.td.update_metrics.remote(
-                            "timing/image_embeds",
-                            value=[round(end_time, 4), round(start_time, 4)],
-                            cumulate=True
-                        )
+                self.td.update_metrics(
+                    "timing/image_embeds",
+                    value=[round(end_time, 4), round(start_time, 4)],
+                    cumulate=True
                 )
-                ray.get(
-                        self.td.update_metrics.remote(
-                            "end_time/image_embeds",
-                            value=[round(end_time, 4)],
-                            cumulate=True
-                        )
+                self.td.update_metrics(
+                    "end_time/image_embeds",
+                    value=[round(end_time, 4)],
+                    cumulate=True
                 )
         profiler_step(actor_image_embeds_profiler)
         MsProbe.debugger_stop('actor_image_embeds')

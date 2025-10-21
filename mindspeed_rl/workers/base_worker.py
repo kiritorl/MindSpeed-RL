@@ -70,6 +70,7 @@ class DispatchZmqParameter:
     get_n_samples: bool = True
     enable_partial_rollout: bool = False
     is_generate: bool = False
+    allow_partial_ready_data: bool = False
 
 
 class BaseRayWorker:
@@ -148,14 +149,13 @@ class BaseWorker(BaseRayWorker, ABC):
         self.model = None
         self.td = None
         self.mm_td = None
-        self.sampling_transfer_dock = None
         self.args = None
         self.zmq_server = None
         self.zmq_client = None
         self.zmq_role = ZMQ_ROLE_NONE
 
     @mstx_timer_decorator
-    def all_consumed(self, experience_consumer_stage, sorted_indexes, use_vllm=False, is_generate=False):
+    def all_consumed(self, experience_consumer_stage, sorted_indexes, use_vllm=False, is_generate=False, get_n_samples=True):
         if self.rl_config.guarantee_order and not sorted_indexes:
             return _DP_RANGE_DATA_CONSUMED_FLAG
         elif self.rl_config.guarantee_order:
@@ -174,11 +174,11 @@ class BaseWorker(BaseRayWorker, ABC):
             rank_flg = (get_tensor_model_parallel_rank(self.parallel_state, use_vllm) == 0 and
                         get_pipeline_model_parallel_rank(self.parallel_state, use_vllm) == 0)
         if rank_flg:
-            if self.sampling_transfer_dock and is_generate:
-                status = torch.tensor(int(not ray.get(self.sampling_transfer_dock.all_consumed.remote(experience_consumer_stage))),
+            if self.td.is_running_dapo() and is_generate:
+                status = torch.tensor(int(not self.td.all_consumed(experience_consumer_stage, topic="sampling", get_n_samples=get_n_samples)),
                                       device=current_device)
             else:
-                status = torch.tensor(int(not ray.get(self.td.all_consumed.remote(experience_consumer_stage))),
+                status = torch.tensor(int(not self.td.all_consumed(experience_consumer_stage, get_n_samples=get_n_samples)),
                                       device=current_device)
         torch.distributed.all_reduce(status, group=get_model_parallel_group(self.parallel_state, use_vllm),
                                      op=torch.distributed.ReduceOp.MAX)
@@ -239,7 +239,7 @@ class BaseWorker(BaseRayWorker, ABC):
         """
         raise NotImplementedError("This method should be implemented by subclasses")
 
-    def init_transfer_dock(self, td, sampling_transfer_dock=None):
+    def init_transfer_dock(self):
         raise NotImplementedError("This method should be implemented by subclasses")
 
     @property
@@ -442,6 +442,7 @@ class BaseWorker(BaseRayWorker, ABC):
         get_n_samples = para.get_n_samples
         enable_partial_rollout = para.enable_partial_rollout
         is_generate = para.is_generate
+        allow_partial_ready_data = para.allow_partial_ready_data
 
         if use_vllm:
             server_flag = True if hasattr(self, "zmq_server_vllm") else False
@@ -453,43 +454,36 @@ class BaseWorker(BaseRayWorker, ABC):
             client = self.zmq_client if self.zmq_client is not None else None
 
         if is_multimodal():
-            if self.sampling_transfer_dock and is_generate:
-                mm_columns = ray.get(self.mm_sampling_transfer_dock.get_columns.remote(experience_consumer_stage))
-            else:
-                mm_columns = ray.get(self.mm_td.get_columns.remote(experience_consumer_stage))
+            mm_columns = self.td.get_columns(experience_consumer_stage, topic="multimodal")
         else:
             mm_columns = []
 
         batch_data = {}
         batch_data_length = {}
         batch_mm_data = {}
+        topic = None
         if server_flag:
-            if self.sampling_transfer_dock and is_generate:
-                td = self.sampling_transfer_dock
+            if self.td.is_running_dapo() and is_generate:
+                topic = "sampling"
             else:
-                td = self.td
+                topic = None
 
             if enable_partial_rollout:
                 # 获取单条数据，不满足的位置补重复样本
                 dp_world_size = self.parallel_state.get_data_parallel_world_size()
-                batch_data, index = ray.get(td.get_experience.remote(experience_consumer_stage, experience_columns,
-                                                                     experience_count, dp_world_size, indexes=indexes,
-                                                                     get_n_samples=get_n_samples))  # cpu数据
+                batch_data, index = self.td.get_experience(consumer=experience_consumer_stage, experience_columns=experience_columns, experience_count=experience_count, 
+                                                            indexes=indexes, get_n_samples=get_n_samples, topic=topic,
+                                                            allow_partial_ready_data=allow_partial_ready_data, dp_size=dp_world_size, require_dp_padding=True)  # cpu数据
             else:
-                batch_data, index = ray.get(
-                    td.get_experience.remote(experience_consumer_stage, experience_columns,
-                                             experience_count, indexes=indexes,
-                                             get_n_samples=get_n_samples,
-                                             use_batch_seqlen_balance=self.rl_config.use_dp_batch_balance))  # cpu数据
+                batch_data, index = self.td.get_experience(consumer=experience_consumer_stage, allow_partial_ready_data=allow_partial_ready_data,
+                                                            experience_count=experience_count, experience_columns=experience_columns,
+                                                            indexes=indexes, get_n_samples=get_n_samples,
+                                                            use_batch_seqlen_balance=self.rl_config.use_dp_batch_balance, topic=topic)  # cpu数据
             batch_data = remove_padding_tensor_dict_to_dict(batch_data)
             if not index:  # 判断是否取出数据，未取出数据为-1
                 index = [-1] * experience_count
             elif is_multimodal():
-                if self.sampling_transfer_dock and is_generate:
-                    batch_mm_data = ray.get(self.mm_sampling_transfer_dock.get_experience.remote(mm_columns, index,
-                                                                                                 get_n_samples))
-                else:
-                    batch_mm_data = ray.get(self.mm_td.get_experience.remote(mm_columns, index, get_n_samples))
+                batch_mm_data = self.td.get_experience(indexes=index, get_n_samples=get_n_samples, topic="multimodal")
 
             if not index:
                 index = [-1] * experience_count
@@ -571,17 +565,16 @@ class BaseWorker(BaseRayWorker, ABC):
     def dispatch_transfer_dock_data(self, experience_consumer_stage,
                                     experience_columns, experience_count, tp_size=1, cp_size=1, cp_algo=None,
                                     use_vllm=False, indexes=None,
-                                    get_n_samples=True, enable_partial_rollout=False, is_generate=False):
+                                    get_n_samples=True, enable_partial_rollout=False, is_generate=False, allow_partial_ready_data=False):
         if self.zmq_role != ZMQ_ROLE_NONE:
-            zmq_parameter = DispatchZmqParameter(experience_consumer_stage,
-                                                 experience_columns, experience_count,
+            zmq_parameter = DispatchZmqParameter(experience_consumer_stage, experience_columns, experience_count,
                                                  tp_size, cp_size, cp_algo,
-                                                 use_vllm, indexes, get_n_samples, enable_partial_rollout, is_generate)
+                                                 use_vllm, indexes, get_n_samples, enable_partial_rollout, is_generate, allow_partial_ready_data)
             return self.dispatch_transfer_dock_data_zmq(zmq_parameter)
 
         pad_id = self.tokenizer.pad if self.tokenizer.pad else self.tokenizer.eod
         if is_multimodal():
-            mm_columns = ray.get(self.mm_td.get_columns.remote(experience_consumer_stage))
+            mm_columns = self.td.get_columns(experience_consumer_stage, topic="multimodal")
         else:
             mm_columns = []
 
@@ -601,28 +594,28 @@ class BaseWorker(BaseRayWorker, ABC):
                         get_pipeline_model_parallel_rank(self.parallel_state, use_vllm) == 0)
 
         if rank_flg:
-            if self.sampling_transfer_dock and is_generate:
-                td = self.sampling_transfer_dock
+            if self.td.is_running_dapo() and is_generate:
+                topic = "sampling"
             else:
-                td = self.td
+                topic = None
 
             if enable_partial_rollout:
                 # 获取单条数据，不满足的位置补重复样本
                 dp_world_size = self.parallel_state.get_data_parallel_world_size()
-                batch_data, index = ray.get(td.get_experience.remote(experience_consumer_stage, experience_columns,
-                                                                     experience_count, dp_world_size, indexes=indexes,
-                                                                     get_n_samples=get_n_samples))  # cpu数据
+                batch_data, index = self.td.get_experience(consumer=experience_consumer_stage, allow_partial_ready_data=allow_partial_ready_data,
+                                                            experience_count=experience_count, experience_columns=experience_columns,
+                                                            indexes=indexes, get_n_samples=get_n_samples, topic=topic,
+                                                            dp_size=dp_world_size, require_dp_padding=True)  # cpu数据
             else:
-                batch_data, index = ray.get(
-                    td.get_experience.remote(experience_consumer_stage, experience_columns,
-                                             experience_count, indexes=indexes,
-                                             get_n_samples=get_n_samples,
-                                             use_batch_seqlen_balance=self.rl_config.use_dp_batch_balance))  # cpu数据
+                batch_data, index = self.td.get_experience(consumer=experience_consumer_stage, allow_partial_ready_data=allow_partial_ready_data,
+                                                            experience_count=experience_count, experience_columns=experience_columns,
+                                                            indexes=indexes, get_n_samples=get_n_samples,
+                                                            use_batch_seqlen_balance=self.rl_config.use_dp_batch_balance, topic=topic)  # cpu数据
             batch_data = remove_padding_tensor_dict_to_dict(batch_data)
             if not index:  # 判断是否取出数据，未取出数据为-1
                 index = [-1] * experience_count
             elif is_multimodal():
-                batch_mm_data = ray.get(self.mm_td.get_experience.remote(mm_columns, index, get_n_samples))
+                batch_mm_data = self.td.get_experience(mm_columns, index, get_n_samples, topic="multimodal")
 
             index = torch.tensor(index + ([-1] * (experience_count - len(index)))).cuda()
         else:
@@ -675,38 +668,28 @@ class BaseWorker(BaseRayWorker, ABC):
             return {}, []
 
     @mstx_timer_decorator
-    def collect_transfer_dock_data(self, output, index, use_vllm=False, is_generate=False, sync=False):
+    def collect_transfer_dock_data(self, output, index, use_vllm=False, is_generate=False, sync=False, data_status="ready"):
         if is_pipeline_last_stage(self.parallel_state, use_vllm) and get_tensor_model_parallel_rank(self.parallel_state,
                                                                                                     use_vllm) == 0:
             output = {key: value.cpu() if not isinstance(value, List) else value for key, value in output.items()}
             output = padding_dict_to_tensor_dict(output)
-            if self.sampling_transfer_dock and is_generate:
-                if sync:
-                    ray.get(self.sampling_transfer_dock.put_experience.remote(data_dict=output, indexes=index))
-                else:
-                    self.sampling_transfer_dock.put_experience.remote(data_dict=output, indexes=index)
-                if is_multimodal():
-                    if sync:
-                        ray.get(self.mm_sampling_transfer_dock.put_experience.remote(batch=output, indexes=index))
-                    else:
-                        self.mm_sampling_transfer_dock.put_experience.remote(batch=output, indexes=index)
+            if self.td.is_running_dapo() and is_generate:
+                #if sync:
+                #    ray.get(self.sampling_transfer_dock.put_experience.remote(data_dict=output, indexes=index))
+                #else:
+                self.td.put_experience(data_dict=output, indexes=index, topic="sampling", data_status=data_status)
             else:
-                if sync:
-                    ray.get(self.td.put_experience.remote(data_dict=output, indexes=index))
-                else:
-                    self.td.put_experience.remote(data_dict=output, indexes=index)
-                if is_multimodal():
-                    if sync:
-                        ray.get(self.mm_td.put_experience.remote(batch=output, indexes=index))
-                    else:
-                        self.mm_td.put_experience.remote(batch=output, indexes=index)
+                #if sync:
+                #    ray.get(self.td.put_experience.remote(data_dict=output, indexes=index))
+                #else:
+                self.td.put_experience(data_dict=output, indexes=index, data_status=data_status)
 
     @mstx_timer_decorator
     def collect_transfer_dock_mm_data(self, output, index, use_vllm=False):
         if is_pipeline_last_stage(self.parallel_state, use_vllm) and get_tensor_model_parallel_rank(self.parallel_state,
                                                                                                     use_vllm) == 0:
             output = {key: value.cpu() if not isinstance(value, List) else value for key, value in output.items()}
-            ray.get(self.mm_td.put_experience.remote(batch=output, indexes=index))
+            self.td.put_experience(batch=output, indexes=index, topic="multimodal")
 
 
     def get_dp_range_indexes(self, experience_count, use_vllm=False, assign_batch_size=None):

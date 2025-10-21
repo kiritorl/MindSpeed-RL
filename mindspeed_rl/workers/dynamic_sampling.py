@@ -2,6 +2,7 @@
 import ray
 import numpy as np
 
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.utils.loggers import Loggers
 from mindspeed_rl.utils.utils import get_current_dp_range_indexes, extract_from_dict, is_multimodal
 from mindspeed_rl.utils.pad_process import remove_padding_tensor_dict_to_dict, padding_dict_to_tensor_dict
@@ -18,11 +19,8 @@ class DynamicSampling(object):
         self.global_batch_size = megatron_config.global_batch_size
         self.guarantee_order = rl_config.guarantee_order
 
-    def init_transfer_dock(self, td, mm_td=None, sampling_transfer_dock=None, mm_sampling_transfer_dock=None):
-        self.td = td
-        self.mm_td = mm_td
-        self.sampling_transfer_dock = sampling_transfer_dock
-        self.mm_sampling_transfer_dock = mm_sampling_transfer_dock
+    def init_transfer_dock(self):
+        self.td = get_tensordock_client()
 
     def dynamic_sampling(self):
         experience_consumer_stage = 'dynamic_sampling'
@@ -32,16 +30,15 @@ class DynamicSampling(object):
         assign_batch_size = self.global_batch_size * self.n_samples_per_prompt
         sorted_indexes = get_current_dp_range_indexes(experience_count=experience_count,
                                                       assign_batch_size=assign_batch_size) if self.guarantee_order else None
-        while not ray.get(self.sampling_transfer_dock.all_consumed.remote(experience_consumer_stage)):
-            batch_data, index = ray.get(
-                self.sampling_transfer_dock.get_experience.remote(
+        while not self.td.all_consumed(experience_consumer_stage, topic="sampling"):
+            batch_data, index = self.td.get_experience(
                     experience_consumer_stage,
-                    experience_columns,
-                    experience_count,
+                    experience_columns=experience_columns,
+                    experience_count=experience_count,
                     indexes=sorted_indexes.pop(0) if self.guarantee_order else None,
-                    get_n_samples=True
+                    get_n_samples=True,
+                    topic="sampling"
                 )
-            )
             batch_data = remove_padding_tensor_dict_to_dict(batch_data)
             if batch_data and index:
                 # filter by metric values
@@ -55,12 +52,13 @@ class DynamicSampling(object):
                     logger.info(f"dynamic_sampling: kept_idx_list is empty")
                     continue
 
-                index_list = ray.get(self.td.prefetch_request_index.remote(len(kept_idx_list)))
+                index_list = self.td.prefetch_request_index(len(kept_idx_list))
                 if index_list:
                     kept_idx_list = kept_idx_list[:len(index_list)]
                     experience_data = extract_from_dict(batch_data, kept_idx_list)
                     experience_data = padding_dict_to_tensor_dict(experience_data)
-                    ray.get(self.td.put_experience.remote(experience_data, index_list))
+                    # 采样后的数据放到default_topic 不是sampling
+                    self.td.put_experience(experience_data, index_list)
                     if is_multimodal():
                         mm_columns = ray.get(self.mm_sampling_transfer_dock.get_columns.remote(experience_consumer_stage))
                         batch_mm_data = ray.get(self.mm_sampling_transfer_dock.get_experience_dict.remote(mm_columns, kept_idx_list, False))

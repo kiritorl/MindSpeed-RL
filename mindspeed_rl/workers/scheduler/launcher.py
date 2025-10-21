@@ -254,13 +254,13 @@ class RayActorGroup:
     def execute_sync_command(self, method_name: str, *args, **kwargs):
         return ray.get(self.execute_async_command(method_name, *args, **kwargs))
 
-    def async_init_transfer_dock(self, transfer_dock, mm_transfer_dock=None):
+    def async_init_transfer_dock(self):
         for actor in self.actor_handlers:
-            self.temp_actor_ref_objs.append(actor.init_transfer_dock.remote(transfer_dock, mm_transfer_dock))
+            self.temp_actor_ref_objs.append(actor.init_transfer_dock.remote())
 
-    def sync_init_transfer_dock(self, transfer_dock, mm_transfer_dock=None, sampling_transfer_dock=None, mm_sampling_transfer_dock=None):
+    def sync_init_transfer_dock(self):
         for actor in self.actor_handlers:
-            ray.get(actor.init_transfer_dock.remote(transfer_dock, mm_transfer_dock, sampling_transfer_dock, mm_sampling_transfer_dock))
+            ray.get(actor.init_transfer_dock.remote())
 
     def enter_infer_mode(self, blocking=False):
         for actor in self.actor_handlers:

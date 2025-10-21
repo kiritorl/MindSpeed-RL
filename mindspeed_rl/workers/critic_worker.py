@@ -7,6 +7,7 @@ import logging as logger
 import ray
 import torch
 
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.config_cls.megatron_config import MegatronConfig
 from mindspeed_rl.config_cls.rl_config import RLConfig
 from mindspeed_rl.config_cls.generate_config import GenerateConfig
@@ -114,11 +115,8 @@ class CriticWorkerBase(BaseWorker):
         self.critic_profiler = profiler_start(self.profiler_config, self.profiler_config.role)
         MsProbe.config_init(self.msprobe_config)
 
-    def init_transfer_dock(self, td, mm_td=None, sampling_transfer_dock=None, mm_sampling_transfer_dock=None):
-        self.td = td
-        self.mm_td = mm_td
-        self.sampling_transfer_dock = sampling_transfer_dock
-        self.mm_sampling_transfer_dock = mm_sampling_transfer_dock
+    def init_transfer_dock(self):
+        self.td = get_tensordock_client()
 
     def get_iteration(self):
         return self.args.iteration
@@ -128,7 +126,8 @@ class CriticWorkerBase(BaseWorker):
         self.critic_offloader.onload_param()
 
         experience_consumer_stage = 'critic_compute_values'
-        experience_columns = ['input_ids', 'prompt_length', "responses", "response_length"]
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
+        # experience_columns = ['input_ids', 'prompt_length', "responses", "response_length"]
         experience_count = self.rl_config.critic_value_dispatch_size
 
         sorted_indexes = self.get_dp_range_indexes(
@@ -171,20 +170,16 @@ class CriticWorkerBase(BaseWorker):
                     MsProbe.save_data({"values": values})
 
                 end_time = time.time()
-                ray.get(
-                    self.td.update_metrics.remote(
-                        "timing/critic_model",
-                        value=[round(end_time, 4), round(start_time, 4)],
-                        cumulate=True
-                    )
+                self.td.update_metrics(
+                    "timing/critic_model",
+                    value=[round(end_time, 4), round(start_time, 4)],
+                    cumulate=True
                 )
-                ray.get(
-                self.td.update_metrics.remote(
+                self.td.update_metrics(
                     "end_time/critic_model",
                     value=[round(end_time, 4)],
                     cumulate=True
                 )
-            )
 
         profiler_step(critic_compute_values_profiler)
         MsProbe.debugger_stop('critic_compute_values')
@@ -198,16 +193,17 @@ class CriticWorkerBase(BaseWorker):
         self.args.curr_iteration = self.iteration
 
         experience_consumer_stage = 'critic_train'
+        experience_columns = self.td.get_columns(consumer=experience_consumer_stage)
 
-        experience_columns = ['responses', 'advantages', 'values', 'returns',
-                             'input_ids', 'response_length', 'prompt_length']
+        # experience_columns = ['responses', 'advantages', 'values', 'returns',
+        #                      'input_ids', 'response_length', 'prompt_length']
 
         experience_count = self.rl_config.critic_update_dispatch_size
         
         learning_rate = None
         for param_group in self.optimizer.param_groups:
             learning_rate = param_group['lr']
-        ray.get(self.td.update_metrics.remote(key='critic/lr', value=learning_rate))
+        self.td.update_metrics(key='critic/lr', value=learning_rate)
         sorted_indexes = self.get_dp_range_indexes(
             experience_count,
             use_vllm=False
@@ -241,15 +237,13 @@ class CriticWorkerBase(BaseWorker):
                 self.num_floating_point_operations_so_far += num_floating_point_operations(self.args,
                                                                                            self.megatron_config.global_batch_size)
                 if self.parallel_state.is_pipeline_last_stage(ignore_virtual=True) and self.parallel_state.get_tensor_model_parallel_rank() == 0 and self.parallel_state.get_context_parallel_rank() == 0:
-                    ray.get(self.td.update_metrics.remote(value=metrics, cumulate=True))
-                    ray.get(
-                        self.td.update_metrics.remote(
-                            "timing/update_critic",
-                            value=[round(time.time(), 4), round(start_time, 4)],
-                            cumulate=True
-                        )
+                    self.td.update_metrics(value=metrics, cumulate=True)
+                    self.td.update_metrics(
+                        "timing/update_critic",
+                        value=[round(time.time(), 4), round(start_time, 4)],
+                        cumulate=True
                     )
-                    
+
         self.critic_offloader.offload_optimizer()
         self.critic_offloader.offload_grad()
         self.critic_offloader.offload_param()

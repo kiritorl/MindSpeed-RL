@@ -8,11 +8,14 @@ import torch
 from codetiming import Timer
 from torch.utils.data import DataLoader
 
-from mindspeed_rl.trainer.utils.transfer_dock import put_prompts_experience
+from mindspeed_rl.trainer.utils.td_mgr import TensorDockManager
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
 from mindspeed_rl.utils.tokenizer import BaseTokenizer
 from mindspeed_rl.workers.rule_reward import RuleReward
 from mindspeed_rl.trainer.base import RayBaseTrainer
-from mindspeed_rl.trainer.utils.transfer_dock import GRPOTransferDock, put_prompts_experience
+from mindspeed_rl.trainer.utils.td_client import get_tensordock_client
+from mindspeed_rl.trainer.utils.td_mgr import TensorDockManager 
+from mindspeed_rl.trainer.utils.td_utils import prepare_prompts_experience
 from mindspeed_rl.trainer.utils.compute_utils import compute_advantage, compute_ppo_data_metrics, apply_kl_penalty
 from mindspeed_rl.workers.scheduler.launcher import RayActorGroup
 from mindspeed_rl.utils.loggers import Loggers
@@ -92,7 +95,8 @@ class RayPPOTrainer(RayBaseTrainer):
             use_kl_in_reward=use_kl_in_reward,
             **kwargs
         )
-
+        self.td_mgr = None
+        self.td = None
         self.transfer_dock = None
         self.metrics = Metric()
         self.kwargs = kwargs
@@ -101,24 +105,72 @@ class RayPPOTrainer(RayBaseTrainer):
         self.addition_consumers = ["compute_kl", "critic_train", "critic_compute_values", "ppo_metrics"]
         if self.dataset_additional_keys:
             self.addition_columns.extend(self.dataset_additional_keys)
+        self.td_max_len = self.global_batch_size
         self.transfer_dock_init()
 
     def transfer_dock_init(self):
-        self.transfer_dock = GRPOTransferDock.remote(
-            self.global_batch_size,
-            self.n_samples_per_prompt,
-            self.metrics,
-            addition_columns=self.addition_columns,
-            addition_consumers=self.addition_consumers
+        # get *nums_td_data* and *base_port* from the config file
+        nums_td_data = 1
+        base_port = None
+
+        self.td_mgr = TensorDockManager.remote(nums_td_data, base_port)
+        ray.get(self.td_mgr.init_ready.remote())
+        self.td = get_tensordock_client()
+
+        experience_columns = ["prompts", "prompt_length", "responses", "response_length", "attention_mask", "labels",
+            "input_ids", "input_ids_length", "actor_rollout", "rm_scores", "token_level_rewards", "old_log_prob",
+            "ref_log_prob", "advantages", "returns"]
+        experience_consumers = ["trainer", "actor_rollout", "actor_log_prob", "ref_log_prob",
+            "actor_train", "compute_advantage", "rule_reward", "reward_scores", "ppo_metrics"]
+
+        if self.addition_columns:
+            for column in self.addition_columns:
+                if column not in experience_columns:
+                    experience_columns.append(column)
+        
+        if self.addition_consumers:
+            for consumer in self.addition_consumers:
+                if consumer not in experience_consumers:
+                    experience_consumers.append(consumer)
+
+        self.td.add_topic(
+                prompts_num=self.td_max_len, n_samples_per_prompt=self.n_samples_per_prompt, experience_columns=experience_columns, timeout=300.0, experience_consumers=experience_consumers, metrics=self.metrics, # topic = DEFAULT_TOPIC
         )
-        self.actor_worker.sync_init_transfer_dock(self.transfer_dock)
-        self.ref_worker.sync_init_transfer_dock(self.transfer_dock)
-        self.critic_worker.sync_init_transfer_dock(self.transfer_dock)
+        consumer_columns = {
+            "actor_rollout": ['prompts', 'prompt_length'],
+            "actor_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
+            "compute_kl": ["old_log_prob", "ref_log_prob", "responses", "rm_scores", "response_length"],
+            "critic_train": ["responses", "advantages", "values", "returns",
+                             "input_ids", "response_length", "prompt_length"],
+            "critic_compute_values": ['input_ids', 'prompt_length', "responses", "response_length"],
+            "ref_log_prob": ["input_ids", "responses", "response_length", "prompt_length"],
+            "actor_train": ["responses", "advantages", "old_log_prob", "ref_log_prob", "input_ids", "response_length",
+                "prompt_length"],
+            "rule_reward": ["prompts", "responses", "response_length",
+                *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "reward_scores": ["input_ids", "prompt_length", "responses", "response_length",
+                *self.actor_worker.megatron_config.dataset_additional_keys],  # additional_key
+            "ppo_metrics": ["rm_scores", "responses", "advantages", "returns", "prompt_length", "response_length", "values"],
+        }
+
+        if self.adv_estimator == "gae":
+            consumer_columns["compute_advantage"] = ["values", "responses", "token_level_rewards", "response_length"]
+            if not self.use_kl_in_reward:
+                consumer_columns["compute_advantage"] = ["values", "responses", "rm_scores", "response_length"]
+        else:
+            consumer_columns["compute_advantage"] = ["responses", "rm_scores", "response_length"]
+
+        self.td.register_consumer_columns_mapping(consumer_columns)
+        self.actor_worker.sync_init_transfer_dock()
+        self.ref_worker.sync_init_transfer_dock()
+        self.critic_worker.sync_init_transfer_dock()
+
         for reward in self.reward_list:
             if hasattr(reward, 'sync_init_transfer_dock'):
-                reward.sync_init_transfer_dock(self.transfer_dock)
+                reward.sync_init_transfer_dock()
             else:
-                reward.init_transfer_dock.remote(self.transfer_dock)
+                reward.init_transfer_dock.remote()
+
 
     def set_actor_log_prob_skip_flag(self):
         global_batch_size = self.actor_worker.megatron_config.global_batch_size
@@ -142,11 +194,10 @@ class RayPPOTrainer(RayBaseTrainer):
             logger.info('async start ppo training at iteration: {}/{} ...'.format(iteration, self.train_iters))
 
         while iteration < self.train_iters:
-            ray.get(self.transfer_dock.clear.remote())
-
+            self.td.clear_topic()
             batch = next(data_iters)
-            batch, indexes = put_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys)
-            ray.get(self.transfer_dock.put_experience.remote(data_dict=batch, indexes=indexes))
+            batch, indexes = prepare_prompts_experience(batch, self.n_samples_per_prompt, self.dataset_additional_keys)
+            self.td.put_experience(data_dict=batch, indexes=indexes)
 
             with Timer(name='iteration', logger=None) as all_timer:
                 # generate sequences
@@ -192,13 +243,13 @@ class RayPPOTrainer(RayBaseTrainer):
 
                 # collect metrics
                 ppo_data_metrics = compute_ppo_data_metrics(
-                    self.transfer_dock,
+                    self.td,
                     self.global_batch_size * self.n_samples_per_prompt,
                     self.tokenizer,
                     self.global_batch_size * self.n_samples_per_prompt,
                     self.guarantee_order
                 )
-                metrics_result = ray.get(self.transfer_dock.get_metrics.remote())
+                metrics_result = self.td.get_metrics()
 
             metrics_result = metrics_post_processing(metrics_result)
             metrics_result = metrics_sort(metrics_result, all_timer.last)
@@ -229,7 +280,6 @@ class RayPPOTrainer(RayBaseTrainer):
 
         start_adv_time = time.time()
         compute_advantage_ref = compute_advantage.options(num_cpus=self.num_cpus_for_local_task).remote(
-            self.transfer_dock,
             self.gamma,
             self.lam,
             adv_estimator=self.adv_estimator,
@@ -243,27 +293,23 @@ class RayPPOTrainer(RayBaseTrainer):
         if blocking:
             ray.get(compute_advantage_ref)
         end_adv_time = time.time()
-        ray.get(
-            self.transfer_dock.update_metrics.remote(
-                "timing/adv",
-                value=[round(end_adv_time, 4), round(start_adv_time, 4)],
-                cumulate=True
-            )
+        
+        self.td.update_metrics(
+            "timing/adv",
+            value=[round(end_adv_time, 4), round(start_adv_time, 4)],
+            cumulate=True
         )
-        ray.get(
-            self.transfer_dock.update_metrics.remote(
-                "end_time/end_adv_time",
-                value=[round(end_adv_time, 4)],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "end_time/end_adv_time",
+            value=[round(end_adv_time, 4)],
+            cumulate=True
         )
 
     def apply_kl_penalty(self, blocking=False, guarantee_order=False):
         experience_count = self.kwargs["kl_dispatch_size"]
-
         start_kl_time = time.time()
         apply_kl_penalty_ref = apply_kl_penalty.options(num_cpus=self.num_cpus_for_local_task).remote(
-            td=self.transfer_dock,
+            td=self.td,
             experience_count=experience_count,
             global_batch_size=self.global_batch_size * self.n_samples_per_prompt,
             guarantee_order=guarantee_order,
@@ -274,19 +320,15 @@ class RayPPOTrainer(RayBaseTrainer):
         if blocking:
             ray.get(apply_kl_penalty_ref)
         end_kl_time = time.time()
-        ray.get(
-            self.transfer_dock.update_metrics.remote(
-                "timing/kl",
-                value=[round(end_kl_time, 4), round(start_kl_time, 4)],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "timing/kl",
+            value=[round(end_kl_time, 4), round(start_kl_time, 4)],
+            cumulate=True
         )
-        ray.get(
-            self.transfer_dock.update_metrics.remote(
-                "end_time/end_kl_time",
-                value=[round(end_kl_time, 4)],
-                cumulate=True
-            )
+        self.td.update_metrics(
+            "end_time/end_kl_time",
+            value=[round(end_kl_time, 4)],
+            cumulate=True
         )
 
     def save_checkpoint(self, iteration: int):
